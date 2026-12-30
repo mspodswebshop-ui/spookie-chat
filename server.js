@@ -119,7 +119,7 @@ let ups = 0;
 function body(req, max) {
   return new Promise((ok, no) => {
     const parts = []; let n = 0;
-    req.on('data', d => { n += d.length; if (n > max) { no(new Fail(413, 'Dit bestand is te groot.')); req.resume(); req.removeAllListeners('data'); } else parts.push(d); });
+    req.on('data', d => { n += d.length; if (n > max) { no(new Fail(413, max === MAX_FILE ? 'Je hebt nog de oude versie van Spookie. Sluit de app helemaal, open hem opnieuw en kies de video nog een keer.' : 'Dit bericht is te groot.')); req.resume(); req.removeAllListeners('data'); } else parts.push(d); });
     req.on('end', () => ok(Buffer.concat(parts))); req.on('error', no); req.on('aborted', () => no(new Fail(400, 'Afgebroken.')));
   });
 }
@@ -399,6 +399,7 @@ async function handle(req, res) {
       brake('up' + me.id, 60);
       const mime = (req.headers['content-type'] || '').split(';')[0]; if (!MIMES.includes(mime)) throw new Fail(415, 'Dit soort bestand kan niet.');
       const big = !(+req.headers['content-length'] <= BIG); if (big && ups >= 2) throw new Fail(503, 'Er worden nu al grote video\'s verstuurd. Probeer het zo weer.'); if (big) ups++;
+      if (big) console.log('grote upload', mime, req.headers['content-length'], 'versie', String(req.headers['x-versie'] || 'oud').slice(0, 20));
       try {
       const data = await body(req, MAX_FILE); if (!data.length) throw new Fail(400, 'Leeg bestand.');
       if (+(await q('select coalesce(sum(size),0)::bigint n from fam_media'))[0].n + data.length > MAX_TOTAL) throw new Fail(507, 'De opslag is vol. Verwijder eerst oude Spotlights.');
