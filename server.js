@@ -4,6 +4,7 @@ import { gzip } from 'node:zlib';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
+import * as webpush from 'web-push';
 import { q, clean, purge } from './db.js';
 
 const PORT = process.env.PORT || 3000, CODE = (process.env.FAMILY_CODE || '').toLowerCase();
@@ -42,6 +43,23 @@ function brake(key, max) { const n = (tries.get(key) || 0) + 1; tries.set(key, n
 const live = new Map();
 const push = (ids, m) => { const s = JSON.stringify(m); for (const id of ids) live.get(id)?.forEach(ws => ws.readyState === 1 && ws.send(s)); };
 const pushAll = m => push([...live.keys()], m);
+
+// Wie de app open voor zich heeft krijgt een melding in de app, de rest een pushmelding.
+const VAPID = process.env.VAPID_PUBLIC && process.env.VAPID_PRIVATE ? { subject: process.env.RENDER_EXTERNAL_URL || 'https://example.com', publicKey: process.env.VAPID_PUBLIC, privateKey: process.env.VAPID_PRIVATE } : null;
+// Alleen echte pushdiensten, zodat niemand de server naar een ander adres kan laten bellen.
+const PUSH_HOST = /^(fcm\.googleapis\.com|([a-z0-9-]+\.)*push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/;
+async function notify(ids, m) {
+  const away = ids.filter(id => ![...(live.get(id) || [])].some(ws => ws.visible));
+  push(ids.filter(id => !away.includes(id)), { t: 'note', ...m });
+  if (!VAPID || !away.length) return;
+  const subs = await q('select endpoint,keys from fam_push where user_id=any($1::int[])', [away]);
+  await Promise.all(subs.map(s => webpush.sendNotification(s, JSON.stringify(m), { vapidDetails: VAPID, TTL: 86400, urgency: 'high', timeout: 10000 }).catch(e => {
+    if (e.statusCode === 404 || e.statusCode === 410) return q('delete from fam_push where endpoint=$1', [s.endpoint]);
+    console.error('push', e.statusCode || e.code || e.message);
+  })));
+}
+const tell = (ids, m) => { notify(ids, m).catch(e => console.error('melding', e.message)); };
+const everyoneBut = async id => (await q('select id from fam_users where id<>$1', [id])).map(r => r.id);
 
 // ---------- media ----------
 const cache = new Map(); let cacheSize = 0;
@@ -104,7 +122,7 @@ const api = {
       q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
       posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
     ]);
-    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin }, code: CODE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin }, code: CODE, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
   },
   async chat(b, me) {
     const w = int(b.with);
@@ -120,6 +138,7 @@ const api = {
     if (to === me.id || (to && !(await q('select 1 from fam_users where id=$1', [to])).length)) throw new Fail(404, 'Deze persoon bestaat niet meer.');
     await q('insert into fam_messages(sender,receiver,body) values($1,$2,$3)', [me.id, to || null, text]);
     if (to) { push([to], { t: 'chat', with: me.id }); push([me.id], { t: 'chat', with: to }); } else pushAll({ t: 'chat', with: 0 });
+    tell(to ? [to] : await everyoneBut(me.id), { title: to ? me.name : 'Hele familie', body: to ? 'Nieuw bericht' : `Nieuw bericht van ${me.name}`, tag: 'chat' + (to ? me.id : 0), go: 'chat' + (to ? me.id : 0) });
   },
   async snap(b, me) {
     const m = (await q('select id,mime from fam_media where id=$1 and owner=$2', [str(b.media, 64), me.id]))[0];
@@ -132,6 +151,9 @@ const api = {
     for (const k of kinds) await q('insert into fam_posts(kind,author,media_id,mime,caption,caption_y) values($1,$2,$3,$4,$5,$6)', [k, me.id, m.id, m.mime, cap, y]);
     push(to, { t: 'chat', with: me.id }); for (const id of to) push([me.id], { t: 'chat', with: id });
     if (kinds.length) pushAll({ t: 'posts' });
+    if (to.length) tell(to, { title: me.name, body: 'Nieuwe snap 👻', tag: 'chat' + me.id, go: 'chat' + me.id });
+    const rest = (await everyoneBut(me.id)).filter(id => !to.includes(id)), spot = b.spotlight === true;
+    if (kinds.length && rest.length) tell(rest, { title: me.name, body: spot ? 'Iets nieuws op Spotlight 🔦' : 'Nieuw verhaal 🌙', tag: (spot ? 'spot' : 'story') + me.id, go: spot ? 'spot' : 'stories' });
   },
   async open(b, me) {
     const m = (await q(`with old as (select id,media_id from fam_messages where id=$1 and receiver=$2 and snap is not null and opened_at is null for update)
@@ -149,6 +171,13 @@ const api = {
   async seen(b, me) { await q('insert into fam_seen select id,$2 from fam_posts where id=$1 and author<>$2 on conflict do nothing', [int(b.id), me.id]); },
   async viewers(b, me) { await ownOrAdmin(me, b.id); return (await q('select user_id from fam_seen where post_id=$1', [int(b.id)])).map(r => r.user_id); },
   async remove(b, me) { const p = await ownOrAdmin(me, b.id); await q('delete from fam_posts where id=$1', [p.id]); if ((await purge(p.media_id)).length) drop(p.media_id); pushAll({ t: 'posts' }); },
+  async subscribe(b, me, req) {
+    let host = ''; try { const u = new URL(b.endpoint); if (u.protocol === 'https:' && !u.port) host = u.hostname; } catch {}
+    const k = { p256dh: str(b.keys?.p256dh, 200), auth: str(b.keys?.auth, 100) };
+    if (!PUSH_HOST.test(host) || b.endpoint.length > 1000 || !k.p256dh || !k.auth) throw new Fail(400, 'Meldingen werken niet in deze browser.');
+    await q('insert into fam_push values($1,$2,$3,$4) on conflict(endpoint) do update set session_id=$2,user_id=$3,keys=$4', [b.endpoint, sha(cookie(req)), me.id, k]);
+  },
+  async unsubscribe(b, me, req) { await q('delete from fam_push where session_id=$1', [sha(cookie(req))]); },
   async profile(b, me) { await q('update fam_users set emoji=$2 where id=$1', [me.id, str(b.emoji, 12) || '👻']); pushAll({ t: 'state' }); },
   async password(b, me, req) {
     brake('pw' + me.id, 10);
@@ -173,7 +202,7 @@ const kick = id => live.get(id)?.forEach(ws => ws.close());
 const MP = 'node_modules/@mediapipe/tasks-vision/';
 const files = {
   '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
-  '/app.js': ['public/app.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
+  '/app.js': ['public/app.js', 'text/javascript'], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
   '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
   '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
   '/vendor/vision.mjs': [MP + 'vision_bundle.mjs', 'text/javascript', 1],
@@ -244,7 +273,7 @@ server.on('upgrade', async (req, sock, head) => {
     if (req.url !== '/ws' || new URL(req.headers.origin).host !== req.headers.host) return sock.destroy();
     const me = await userOf(req); if (!me) return sock.destroy();
     wss.handleUpgrade(req, sock, head, ws => {
-      ws.alive = true; ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
+      ws.alive = true; ws.visible = false; ws.on('message', d => { ws.visible = String(d) === '1'; }); ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
       if (!live.has(me.id)) live.set(me.id, new Set()); live.get(me.id).add(ws);
       ws.on('close', () => { const s = live.get(me.id); s?.delete(ws); if (!s?.size) live.delete(me.id); });
     });

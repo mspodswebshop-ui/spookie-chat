@@ -3,7 +3,7 @@ const $ = i => document.getElementById(i), all = s => [...document.querySelector
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
 const btn = (cls, txt, fn, label) => { const b = el('button', cls, txt); b.type = 'button'; b.onclick = fn; if (label) b.setAttribute('aria-label', label); return b; };
 let S = null, tab = 'camera', chat = null, target = null, tt;
-function toast(t) { const b = $('toast'); b.textContent = t; b.hidden = false; ($('sheet').open ? $('sheet') : document.body).append(b); clearTimeout(tt); tt = setTimeout(() => { b.hidden = true; }, 3500); }
+function toast(t, tap) { const b = $('toast'); b.textContent = t; b.onclick = tap ? () => { b.hidden = true; tap(); } : null; b.hidden = false; ($('sheet').open ? $('sheet') : document.body).append(b); clearTimeout(tt); tt = setTimeout(() => { b.hidden = true; }, 3500); }
 async function api(name, data = {}, raw) {
   let r; try { r = await fetch('/api/' + name, { method: 'POST', headers: { 'content-type': raw ? raw.type : 'application/json' }, body: raw || JSON.stringify(data) }); } catch { throw new Error('Geen verbinding. Probeer het opnieuw.'); }
   const j = await r.json().catch(() => ({ error: 'Er ging iets mis. Probeer het opnieuw.' }));
@@ -28,21 +28,22 @@ $('fauth').onsubmit = run(async e => {
 });
 async function boot() {
   try { S = await api('state'); } catch (e) { if (e.message.startsWith('Log')) return auth(!!invited); $('auth').hidden = false; auth(false); return toast(e.message); }
-  $('auth').hidden = true; $('app').hidden = false; render(); go('camera'); connect();
+  $('auth').hidden = true; $('app').hidden = false; render(); go('camera'); connect(); const to = new URLSearchParams(location.search).get('go'); if (to) { history.replaceState(null, '', '/'); jump(to); } if (pushState() === 'aan') turnOn(true).catch(() => {});
 }
 
 // ---------- live ----------
 let ws, wait = 1000, rt;
-function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; refresh(); };
-  ws.onmessage = e => { const m = JSON.parse(e.data); refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
+function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; seen(); refresh(); };
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'note') { if (m.go !== 'chat' + chat && !V) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
   ws.onclose = () => { if (S) { refresh(); setTimeout(connect, wait); wait = Math.min(20000, wait * 2); } }; }
+const seen = () => { if (ws?.readyState === 1) ws.send(document.hidden ? '0' : '1'); };
 function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); } } catch {} }, 150); }
 
 // ---------- navigatie ----------
 const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camStatus').hidden = !t; });
 const camOn = () => !!S && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
 let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(true); cam.stop(); } was = on; }
-document.addEventListener('visibilitychange', () => { syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
+document.addEventListener('visibilitychange', () => { seen(); syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
 function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
 all('#nav button').forEach(b => { b.onclick = () => go(b.dataset.v); });
 all('[data-close]').forEach(b => { b.onclick = () => { $(b.dataset.close).hidden = true; chat = null; refresh(); syncCam(); }; });
@@ -54,7 +55,9 @@ function render() {
   const others = S.members.filter(m => m.id !== S.me.id).sort((a, b) => new Date(last[b.id]?.at || 0) - new Date(last[a.id]?.at || 0));
   const line = (m, u) => { if (u?.snap) return 'Nieuwe snap'; if (!m) return 'Zeg hallo'; const mine = m.from === S.me.id, p = !m.to && !mine ? who(m.from).name + ': ' : mine ? 'Jij: ' : ''; return (m.snap ? mine ? m.opened ? 'Snap geopend' : 'Snap verstuurd' : 'Snap bekeken' : p + m.body) + ' · ' + ago(m.at); };
   const row = (id, e, name, m, u) => { const c = u?.n; return fill(btn('row' + (c ? ' new' : ''), '', () => openChat(id)), av(e), el('span', '', el('strong', '', name), el('small', '', line(m, u))), c ? el('span', 'badge', String(c)) : null); };
-  $('chatList').replaceChildren(row(0, '🏠', 'Hele familie', last[0], { n: S.group }), ...others.map(m => row(m.id, m.emoji, m.name, last[m.id], unread[m.id])));
+  navigator.setAppBadge?.(n).catch(() => {});
+  const nag = !['aan', 'geen'].includes(pushState()) ? fill(btn('row nag', '', askPush), av('🔔'), el('span', '', el('strong', '', 'Zet meldingen aan'), el('small', '', 'Dan mis je geen snap, ook als de app dicht is'))) : null;
+  $('chatList').replaceChildren(...(nag ? [nag] : []), row(0, '🏠', 'Hele familie', last[0], { n: S.group }), ...others.map(m => row(m.id, m.emoji, m.name, last[m.id], unread[m.id])));
   if (!others.length) { const d = el('div', 'empty', el('p', '', 'Je bent hier nog alleen. Stuur je familie de uitnodiging.')); d.append(btn('cta', 'Mensen toevoegen', invite)); $('chatList').append(d); }
   // verhalen
   const by = new Map(); for (const p of S.stories) by.set(p.author, [...(by.get(p.author) || []), p]);
@@ -151,6 +154,24 @@ const moreSpot = run(async () => { if (spotBusy || spotEnd) return; spotBusy = t
     a.append(m); if (p.caption) { const c = el('div', 'cap', p.caption); c.style.top = p.y * 100 + '%'; c.style.pointerEvents = 'none'; a.append(c); } a.append(el('div', 'spinfo', av(u.emoji), el('span', '', `${u.name} · ${ago(p.at)}`)), side); $('spot').append(a); spotIO.observe(a); }
   if (!$('spot').children.length) { const d = el('div', 'empty', el('p', '', 'Spotlight is nog leeg. Zet er als eerste een foto of video op.')); d.append(btn('cta', 'Naar de camera', () => go('camera'))); $('spot').append(d); } } finally { spotBusy = false; } });
 
+// ---------- meldingen ----------
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
+function pushState() { if (!S?.vapid) return 'geen'; if (!('PushManager' in window) || !('serviceWorker' in navigator) || !('Notification' in window)) return ios ? 'installeer' : 'geen'; if (Notification.permission === 'denied') return 'geblokkeerd'; return Notification.permission === 'granted' && store('push') === '1' ? 'aan' : 'uit'; }
+async function turnOn(quiet) {
+  if (!quiet && await Notification.requestPermission() !== 'granted') throw new Error('Je hebt meldingen niet toegestaan.');
+  await navigator.serviceWorker.register('/sw.js'); const r = await navigator.serviceWorker.ready, raw = atob(S.vapid.replace(/-/g, '+').replace(/_/g, '/'));
+  const sub = await r.pushManager.getSubscription() || await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(raw, c => c.charCodeAt(0)) });
+  await api('subscribe', sub.toJSON()); store('push', '1');
+}
+const askPush = run(async () => { const st = pushState(), close = () => btn('cta', 'Oké', () => $('sheet').close());
+  if (st === 'installeer') return sheet('Eerst op je beginscherm', el('p', '', 'Op een iPhone werken meldingen alleen als Spookie op je beginscherm staat. Tik in Safari op Deel, kies "Zet op beginscherm", open Spookie daar en zet dan meldingen aan. Je hebt iOS 16.4 of nieuwer nodig.'), close());
+  if (st === 'geblokkeerd') return sheet('Meldingen zijn geblokkeerd', el('p', '', 'Zet meldingen voor Spookie weer aan in de instellingen van je telefoon of browser, en open de app daarna opnieuw.'), close());
+  if (st === 'aan') { await api('unsubscribe'); store('push', '0'); toast('Meldingen uit'); } else { try { await turnOn(); } catch (e) { render(); throw e.name === 'AbortError' ? new Error('Aanzetten is niet gelukt. Probeer het opnieuw.') : e; } toast('Meldingen aan'); }
+  render(); if ($('sheet').open) profile(); });
+function jump(g) { if (!S || !$('edit').hidden) return; if ($('sheet').open) $('sheet').close(); if (V) endView(); chat = null; $('chat').hidden = true; const m = /^chat(\d+)$/.exec(g); if (m) { go('chats'); if (+m[1] !== S.me.id) openChat(+m[1]); } else if (['chats', 'stories', 'spot'].includes(g)) go(g); }
+navigator.serviceWorker?.addEventListener('message', e => jump(e.data?.go));
+
 // ---------- profiel en uitnodigen ----------
 const EMO = ['👻', '🦊', '🐼', '🦁', '🐯', '🐸', '🐙', '🦄', '🐝', '🦋', '🐢', '🐧', '🌻', '🌙', '⚽', '🎮', '🎧', '👑', '🧕', '👵', '👴', '👩', '👨', '👧', '👦', '👶'];
 const invite = run(async () => { const url = location.origin + '/#' + S.code, text = 'Kom bij onze familie op Spookie!'; if (navigator.share) { try { return await navigator.share({ title: 'Spookie', text, url }); } catch (e) { if (e.name === 'AbortError') return; } } try { await navigator.clipboard.writeText(url); toast('Uitnodigingslink gekopieerd'); } catch { prompt('Kopieer deze link:', url); } });
@@ -158,7 +179,7 @@ all('[data-invite]').forEach(b => { b.onclick = invite; });
 function profile() { const e = el('div', 'emoji'); for (const x of EMO) { const b = btn('', x, run(async () => { await api('profile', { emoji: x }); S.me.emoji = x; $('meBtn').textContent = x; [...e.children].forEach(c => c.setAttribute('aria-pressed', c === b)); }), 'Avatar ' + x); b.setAttribute('aria-pressed', x === S.me.emoji); e.append(b); }
   const out = run(async () => { await api('logout'); S = null; location.reload(); });
   sheet(S.me.name, el('h3', '', 'Kies je avatar'), e, el('h3', '', 'Familie'), ...S.members.map(m => { const r = el('div', 'row', av(m.emoji), el('span', '', el('strong', '', m.name + (m.id === S.me.id ? ' (jij)' : '')), m.admin ? el('small', '', 'Beheerder') : null)); if (S.me.admin && m.id !== S.me.id) r.append(btn('small', 'Beheer', () => manage(m))); return r; }),
-    el('div', 'acts', btn('small', 'Mensen toevoegen', invite), btn('small', 'Wachtwoord wijzigen', passwd), btn('small warn', 'Uitloggen', out)), btn('cta', 'Klaar', () => $('sheet').close())); }
+    el('div', 'acts', btn('small', 'Mensen toevoegen', invite), pushState() === 'geen' ? null : btn('small', pushState() === 'aan' ? 'Meldingen uitzetten' : 'Meldingen aanzetten', askPush), btn('small', 'Wachtwoord wijzigen', passwd), btn('small warn', 'Uitloggen', out)), btn('cta', 'Klaar', () => $('sheet').close())); }
 function manage(m) { sheet(m.name, el('p', '', 'Wachtwoord vergeten? Maak een tijdelijk wachtwoord en geef het door.'), el('div', 'acts', btn('small', 'Tijdelijk wachtwoord maken', run(async () => { const { temp } = await api('reset', { user: m.id }); sheet('Tijdelijk wachtwoord', el('p', '', `Voor ${m.name}. Je ziet het maar één keer:`), el('h2', '', temp), btn('cta', 'Klaar', () => $('sheet').close())); })),
   btn('small warn', 'Verwijderen uit de familie', run(async () => { if (!confirm(`${m.name} verwijderen? Alle foto's en berichten van ${m.name} gaan ook weg.`)) return; await api('kick', { user: m.id }); $('sheet').close(); toast(m.name + ' is verwijderd'); refresh(); }))), btn('cta', 'Terug', profile)); }
 function passwd() { const f = el('form'), a = el('input'), b = el('input'); for (const [i, t, c, id] of [[a, 'Huidig wachtwoord', 'current-password', 'p1'], [b, 'Nieuw wachtwoord', 'new-password', 'p2']]) { i.type = 'password'; i.autocomplete = c; i.id = id; const l = el('label', '', t); l.htmlFor = id; f.append(l, i); } f.append(el('button', 'cta', 'Opslaan')); f.onsubmit = run(async e => { e.preventDefault(); await api('password', { old: a.value, next: b.value }); $('sheet').close(); toast('Wachtwoord gewijzigd'); }); sheet('Wachtwoord wijzigen', f, btn('link', 'Terug', profile)); }

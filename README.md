@@ -9,3 +9,4 @@ Een besloten foto- en chatapp voor één familie: camera met filters, snaps die 
 - `FAMILY_CODE`: nodig om een account te maken. Het eerste account wordt beheerder.
 
 Gezichtsherkenning voor de filters (MediaPipe, Apache 2.0) draait volledig in de browser.
+- `VAPID_PUBLIC` en `VAPID_PRIVATE`: sleutels voor pushmeldingen (`npx web-push generate-vapid-keys`).

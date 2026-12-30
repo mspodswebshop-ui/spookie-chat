@@ -28,6 +28,9 @@ create table if not exists fam_posts(
   caption_y real not null default .5, created_at timestamptz not null default now());
 create table if not exists fam_seen(post_id bigint references fam_posts(id) on delete cascade, user_id int references fam_users(id) on delete cascade, primary key(post_id,user_id));
 create table if not exists fam_likes(post_id bigint references fam_posts(id) on delete cascade, user_id int references fam_users(id) on delete cascade, primary key(post_id,user_id));
+create table if not exists fam_push(
+  endpoint text primary key, session_id text not null references fam_sessions(id) on delete cascade,
+  user_id int not null references fam_users(id) on delete cascade, keys jsonb not null);
 `);
 
 // Media bestaat alleen zolang een ongeopende snap of een bericht op verhaal/Spotlight ernaar verwijst.
