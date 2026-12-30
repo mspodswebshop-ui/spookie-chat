@@ -80,3 +80,4 @@ nav button{font-size:12px;padding:0}#joinBar{background:#2fa866;color:#06240f;fo
 #call:not([hidden])~#toast{bottom:auto;top:calc(76px + var(--top))}
 .av,.round{overflow:hidden}.pf{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}.av.big{width:96px;height:96px;font-size:54px}.mypic{display:flex;gap:16px;align-items:center;margin:4px 0 10px}.mypic .acts{margin:0}
 .crop{display:block;width:min(270px,72vw);aspect-ratio:1;border-radius:50%;margin:14px auto 4px;touch-action:none;cursor:grab;border:4px solid var(--acc)}#pfz{padding:0;border:0;background:none;accent-color:var(--acc)}.mini{display:inline-block;width:22px;height:22px;font-style:normal;line-height:22px;text-align:center;vertical-align:middle;margin-right:5px}
+.whole{position:relative;z-index:1}.haze{position:absolute;inset:0;filter:blur(24px) brightness(.55);transform:scale(1.15)}#spot .cap,.spinfo,.spside{z-index:2}

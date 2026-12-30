@@ -347,7 +347,7 @@ const MP = 'node_modules/@mediapipe/tasks-vision/';
 const files = {
   '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
   '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/games.js': ['public/games.js', 'text/javascript'], '/solo.js': ['public/solo.js', 'text/javascript'], '/world.js': ['public/world.js', 'text/javascript'], '/level.js': ['public/level.js', 'text/javascript'], '/video.js': ['public/video.js', 'text/javascript'], '/stickers.js': ['public/stickers.js', 'text/javascript'],
-  '/vendor/three.mjs': ['node_modules/three/build/three.module.js', 'text/javascript', 1], '/vendor/three.core.js': ['node_modules/three/build/three.core.js', 'text/javascript', 1], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
+  '/vendor/mediabunny.mjs': ['node_modules/mediabunny/dist/bundles/mediabunny.min.mjs', 'text/javascript', 1], '/vendor/three.mjs': ['node_modules/three/build/three.module.js', 'text/javascript', 1], '/vendor/three.core.js': ['node_modules/three/build/three.core.js', 'text/javascript', 1], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
   '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
   '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
   '/vendor/vision.mjs': [MP + 'vision_bundle.mjs', 'text/javascript', 1],
