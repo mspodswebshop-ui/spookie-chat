@@ -21,9 +21,9 @@
     <div class="camtop"><button id="meBtn" class="round" aria-label="Instellingen"></button><button id="flip" class="round" aria-label="Camera draaien">🔄</button></div>
     <div class="cambot"><p id="fname"></p>
       <div id="filters" role="radiogroup" aria-label="Filters"></div>
-      <div class="shoot"><button id="gallery" class="round" aria-label="Foto kiezen">🖼️</button><button id="shutter" aria-label="Foto maken, vasthouden voor video"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="46"/></svg></button><span class="round ghost"></span></div>
-      <p class="hint" id="hint">Tik voor een foto, houd vast voor een video</p></div>
-    <input type="file" id="file" accept="image/*" hidden>
+      <div class="shoot"><button id="gallery" class="round" aria-label="Foto of video kiezen">🖼️</button><button id="shutter" aria-label="Foto maken, vasthouden voor video"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="46"/></svg></button><button id="recBtn" class="round" aria-label="Video opnemen" aria-pressed="false">🎥</button></div>
+      <p class="hint" id="hint">Tik voor een foto. Video: tik op 🎥 of houd vast</p></div>
+    <input type="file" id="file" accept="image/*,video/*" hidden>
   </section>
   <section id="v-chats" class="view page" hidden><header class="bar"><h2>Chats</h2><button class="small" id="newGroup">Nieuwe groep</button><button class="small" data-invite aria-label="Mensen toevoegen">Uitnodigen</button></header><div id="chatList"></div></section>
   <section id="v-stories" class="view page" hidden><header class="bar"><h2>Verhalen</h2></header><div id="storyList"></div></section>

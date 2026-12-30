@@ -12,7 +12,7 @@ const PORT = process.env.PORT || 3000;
 // Instellingen van de familie; de code uit de omgeving geldt tot de beheerder een nieuwe maakt.
 const conf = { code: (process.env.FAMILY_CODE || '').toLowerCase(), open: '1', group: 'Hele familie', ...Object.fromEntries((await q('select key,value from fam_settings')).map(r => [r.key, r.value])) };
 const setConf = async (k, v) => { await q('insert into fam_settings values($1,$2) on conflict(key) do update set value=$2', [k, v]); conf[k] = v; };
-const MAX_FILE = 12e6, MAX_TOTAL = 350e6;
+const MAX_FILE = 36e6, BIG = 3e6, MAX_TOTAL = 350e6;
 const MIMES = ['image/jpeg', 'video/mp4', 'video/webm', 'audio/mp4', 'audio/webm'];
 const kdf = promisify(scrypt), zip = promisify(gzip);
 const sha = s => createHash('sha256').update(s).digest('hex');
@@ -108,12 +108,14 @@ function chatPush(me, c) { if (c.group) push([me.id, ...c.ids], { t: 'chat', wit
 // ---------- media ----------
 const cache = new Map(); let cacheSize = 0;
 function drop(id) { const m = cache.get(id); if (m) { cacheSize -= m.data.length; cache.delete(id); } }
+// Grote bestanden komen niet in het geheugen, die gaan in stukjes naar buiten.
 async function media(id) {
   if (cache.has(id)) return cache.get(id);
-  const m = (await q('select mime,data from fam_media where id=$1', [id]))[0];
-  if (m) { cache.set(id, m); cacheSize += m.data.length; for (const k of cache.keys()) { if (cacheSize < 50e6) break; drop(k); } }
+  const m = (await q('select mime,size,case when size<=$2 then data end as data from fam_media where id=$1', [id, BIG]))[0];
+  if (m?.data) { cache.set(id, m); cacheSize += m.data.length; for (const k of cache.keys()) { if (cacheSize < 50e6) break; drop(k); } }
   return m;
 }
+let ups = 0;
 function body(req, max) {
   return new Promise((ok, no) => {
     const parts = []; let n = 0;
@@ -337,7 +339,7 @@ const kick = id => live.get(id)?.forEach(ws => ws.close());
 const MP = 'node_modules/@mediapipe/tasks-vision/';
 const files = {
   '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
-  '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/games.js': ['public/games.js', 'text/javascript'], '/solo.js': ['public/solo.js', 'text/javascript'], '/world.js': ['public/world.js', 'text/javascript'], '/level.js': ['public/level.js', 'text/javascript'], '/stickers.js': ['public/stickers.js', 'text/javascript'],
+  '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/games.js': ['public/games.js', 'text/javascript'], '/solo.js': ['public/solo.js', 'text/javascript'], '/world.js': ['public/world.js', 'text/javascript'], '/level.js': ['public/level.js', 'text/javascript'], '/video.js': ['public/video.js', 'text/javascript'], '/stickers.js': ['public/stickers.js', 'text/javascript'],
   '/vendor/three.mjs': ['node_modules/three/build/three.module.js', 'text/javascript', 1], '/vendor/three.core.js': ['node_modules/three/build/three.core.js', 'text/javascript', 1], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
   '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
   '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
@@ -345,7 +347,7 @@ const files = {
   '/vendor/wasm.js': [MP + 'wasm/vision_wasm_internal.js', 'text/javascript', 1],
   '/vendor/wasm.wasm': [MP + 'wasm/vision_wasm_internal.wasm', 'application/wasm', 1]
 };
-const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'call.js', 'games.js', 'solo.js', 'world.js', 'level.js', 'stickers.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
+const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'call.js', 'games.js', 'solo.js', 'world.js', 'level.js', 'stickers.js', 'video.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
 const loaded = new Map();
 const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { if (path === '/') raw = Buffer.from(raw.toString().replace('__VERSIE__', VERSION)); const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -369,12 +371,17 @@ async function handle(req, res) {
     const m = (may?.post || may?.snap || may?.keep) && await media(id);
     if (!m) throw new Fail(404, 'Niet gevonden');
     // Safari speelt video alleen af als de server stukken (Range) kan sturen.
-    const size = m.data.length, r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    const size = m.size, r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
     let a = 0, z = size - 1;
     if (r && (r[1] || r[2])) { if (r[1]) { a = +r[1]; if (r[2]) z = Math.min(z, +r[2]); } else a = Math.max(0, size - +r[2]); if (a > z) { res.setHeader('content-range', `bytes */${size}`); throw new Fail(416, 'Range'); } res.statusCode = 206; res.setHeader('content-range', `bytes ${a}-${z}/${size}`); }
     res.setHeader('content-type', m.mime); res.setHeader('content-length', z - a + 1); res.setHeader('accept-ranges', 'bytes');
     res.setHeader('cache-control', may.post || may.keep ? 'private, max-age=86400' : 'no-store');
-    return res.end(m.data.subarray(a, z + 1));
+    if (m.data) return res.end(m.data.subarray(a, z + 1));
+    for (; a <= z && !res.destroyed; a += 1e6) {
+      const part = (await q('select substring(data from $2::int for $3::int) d from fam_media where id=$1', [id, a + 1, Math.min(1e6, z - a + 1)]))[0]?.d; if (!part?.length) return res.destroy();
+      if (!res.write(part) && !res.destroyed) await new Promise(ok => { const f = () => { res.off('drain', f); res.off('close', f); ok(); }; res.on('drain', f); res.on('close', f); });
+    }
+    return res.end();
   }
   if (path.startsWith('/api/') && req.method === 'POST') {
     let same = false; try { same = new URL(req.headers.origin).host === req.headers.host; } catch {}
@@ -384,11 +391,14 @@ async function handle(req, res) {
       const me = await userOf(req); if (!me) throw new Fail(401, 'Log opnieuw in.');
       brake('up' + me.id, 60);
       const mime = (req.headers['content-type'] || '').split(';')[0]; if (!MIMES.includes(mime)) throw new Fail(415, 'Dit soort bestand kan niet.');
+      const big = !(+req.headers['content-length'] <= BIG); if (big && ups >= 2) throw new Fail(503, 'Er worden nu al grote video\'s verstuurd. Probeer het zo weer.'); if (big) ups++;
+      try {
       const data = await body(req, MAX_FILE); if (!data.length) throw new Fail(400, 'Leeg bestand.');
       if (+(await q('select coalesce(sum(size),0)::bigint n from fam_media'))[0].n + data.length > MAX_TOTAL) throw new Fail(507, 'De opslag is vol. Verwijder eerst oude Spotlights.');
       const id = randomBytes(16).toString('hex');
       await q('insert into fam_media(id,owner,mime,data,size) values($1,$2,$3,$4,$5)', [id, me.id, mime, data, data.length]);
       return json(res, { id });
+      } finally { if (big) ups--; }
     }
     let b; try { b = JSON.parse((await body(req, 60000)).toString() || '{}'); } catch (e) { throw e instanceof Fail ? e : new Fail(400, 'Ongeldig verzoek.'); }
     if (!b || typeof b !== 'object') throw new Fail(400, 'Ongeldig verzoek.');
@@ -404,6 +414,7 @@ const server = http.createServer((req, res) => handle(req, res).catch(e => {
   if (res.headersSent) return res.destroy();
   res.statusCode = e.status || 500; json(res, { error: e.status ? e.message : 'Er ging iets mis. Probeer het opnieuw.' });
 }));
+server.requestTimeout = 15 * 60e3;
 const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
 server.on('upgrade', async (req, sock, head) => {
   sock.on('error', () => {});

@@ -30,6 +30,7 @@ create table if not exists fam_seen(post_id bigint references fam_posts(id) on d
 create table if not exists fam_likes(post_id bigint references fam_posts(id) on delete cascade, user_id int references fam_users(id) on delete cascade, primary key(post_id,user_id));
 alter table fam_users add column if not exists owner boolean not null default false;
 update fam_users set owner=true where id=(select min(id) from fam_users where admin) and not exists(select 1 from fam_users where owner);
+alter table fam_media alter column data set storage external;
 create table if not exists fam_groups(id serial primary key, name text not null, emoji text not null default '⭐', owner int references fam_users(id) on delete set null, created_at timestamptz not null default now());
 create table if not exists fam_group_members(group_id int not null references fam_groups(id) on delete cascade, user_id int not null references fam_users(id) on delete cascade, read bigint not null default 0, joined_at timestamptz not null default now(), primary key(group_id,user_id));
 alter table fam_messages add column if not exists group_id int references fam_groups(id) on delete cascade, add column if not exists audio text, add column if not exists dur real, add column if not exists sticker text;

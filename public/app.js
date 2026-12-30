@@ -1,6 +1,7 @@
 import { Camera, FILTERS } from '/camera.js';
 import { setupCalls } from '/call.js';
 import { setupGames } from '/games.js';
+import { inspect, convert, MAX_SEC } from '/video.js';
 import { STICKERS, stickerImg, makeSticker } from '/stickers.js';
 const $ = i => document.getElementById(i), all = s => [...document.querySelectorAll(s)];
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null && k !== false)); return e; };
@@ -11,11 +12,12 @@ function toast(t, tap) { const b = T; b.textContent = t; b.onclick = tap ? () =>
 const VER = document.querySelector('meta[name=versie]').content;
 async function api(name, data = {}, raw) {
   if (name === 'state') data = { v: VER };
-  let r; try { r = await fetch('/api/' + name, { method: 'POST', headers: { 'content-type': raw ? raw.type : 'application/json' }, body: raw || JSON.stringify(data) }); } catch { throw new Error('Geen verbinding. Probeer het opnieuw.'); }
+  let r; try { if (raw?.size > 1e6) r = await upload(raw); else r = await fetch('/api/' + name, { method: 'POST', headers: { 'content-type': raw ? raw.type : 'application/json' }, body: raw || JSON.stringify(data) }); } catch { throw new Error('Geen verbinding. Probeer het opnieuw.'); }
   const j = await r.json().catch(() => ({ error: 'Er ging iets mis. Probeer het opnieuw.' }));
   if (r.status === 401 && S) { S = null; ws?.close(); location.reload(); }
   if (!r.ok) throw new Error(j.error); return j;
 }
+const upload = raw => new Promise((ok, no) => { const x = new XMLHttpRequest(); x.open('POST', '/api/media'); x.setRequestHeader('content-type', raw.type); x.upload.onprogress = e => toast(e.loaded < e.total ? `Versturen… ${e.loaded / e.total * 100 | 0}%` : 'Bijna klaar…'); x.onload = () => ok({ status: x.status, ok: x.status < 300, json: async () => JSON.parse(x.responseText) }); x.onerror = no; x.send(raw); });
 const run = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message || 'Er ging iets mis.'); } };
 const who = id => S.members.find(m => m.id === id) || { id, name: 'Iemand', emoji: '👻' };
 const groupOf = id => S.groups.find(g => g.id === -id);
@@ -64,8 +66,8 @@ const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camSt
 const camOn = () => !!S && !phone.active && !games.active && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
 const games = setupGames({ $, el, btn, fill: (b, ...k) => fill(b, ...k), av, api, who, me: () => S.me.id, toast, sheet, run, ws: () => ws, changed: () => syncCam() });
 const phone = setupCalls({ api, who, chatInfo, toast, ice: () => S.ice, changed: () => { syncCam(); all('#spot video').forEach(v => v.pause()); if (!phone.active) refresh(); } });
-function onCall(m) { if (m.kind === 'ring' && !phone.active) { if (recording) endRec(true); stopRec(); player.pause(); if ($('sheet').open) $('sheet').close(); if (V) endView(); } phone.receive(m); }
-let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(true); cam.stop(); } was = on; }
+function onCall(m) { if (m.kind === 'ring' && !phone.active) { if (recording) endRec(); stopRec(); player.pause(); work?.stop(); if ($('sheet').open) $('sheet').close(); if (V) endView(); } phone.receive(m); }
+let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(); cam.stop(); } was = on; }
 document.addEventListener('visibilitychange', () => { seen(); syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
 function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot', 'games']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'games') games.hub(); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
 all('#nav button').forEach(b => { b.onclick = () => go(b.dataset.v); });
@@ -97,17 +99,28 @@ const badge = (v, n) => { const b = document.querySelector(`#nav [data-v=${v}] b
 
 // ---------- camera ----------
 FILTERS.forEach(([name, icon], i) => { const b = btn('', icon, () => { cam.pick(i); $('fname').textContent = i ? name : ''; all('#filters button').forEach((x, j) => x.setAttribute('aria-checked', i === j)); b.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); }, name); b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', !i); $('filters').append(b); });
-$('flip').onclick = () => cam.flip(); $('meBtn').onclick = () => profile();
+$('flip').onclick = () => recording ? toast('Draaien kan niet tijdens een opname.') : cam.flip(); $('meBtn').onclick = () => profile();
 let recording = false, hold, stopT, down = false; const sh = $('shutter');
 const snapPhoto = run(async () => { if (!cam.s) return toast('De camera staat nog niet aan.'); edit(await cam.photo()); });
-sh.onpointerdown = e => { if (e.button) return; down = true; sh.setPointerCapture(e.pointerId); hold = setTimeout(() => { if (!cam.s) return; if (!cam.mime) return toast('Video opnemen kan niet in deze browser.'); try { cam.record(); } catch { return toast('Video opnemen lukt niet op dit toestel.'); } recording = true; sh.classList.add('rec'); stopT = setTimeout(() => endRec(), 10000); }, 350); };
+sh.onpointerdown = e => { if (e.button) return; down = true; sh.setPointerCapture(e.pointerId); hold = setTimeout(startRec, recording ? 1e6 : 350); };
+const HINT = $('hint').textContent; let recI;
+function startRec() { if (recording) return; if (!cam.s) return toast('De camera staat nog niet aan.'); if (!cam.mime) return toast('Video opnemen kan niet in deze browser.'); try { cam.record(); } catch { return toast('Video opnemen lukt niet op dit toestel.'); } recording = true; sh.classList.add('rec'); $('recBtn').textContent = '⏹️'; $('recBtn').setAttribute('aria-pressed', true); $('recBtn').setAttribute('aria-label', 'Stoppen met opnemen'); const t0 = Date.now(), f = () => { $('hint').textContent = `🔴 ${secs((Date.now() - t0) / 1000)} / ${secs(MAX_SEC)}`; }; $('hint').classList.add('on'); f(); recI = setInterval(f, 500); stopT = setTimeout(() => endRec(), MAX_SEC * 1000); }
+$('recBtn').onclick = () => recording ? endRec() : startRec();
 sh.onpointerup = () => { if (!down) return; down = false; clearTimeout(hold); if (recording) endRec(); else snapPhoto(); };
 sh.onpointercancel = () => { down = false; clearTimeout(hold); if (recording) endRec(); };
-sh.onclick = e => { if (e.detail === 0) snapPhoto(); }; sh.oncontextmenu = e => e.preventDefault();
-async function endRec(trash) { if (!recording) return; recording = down = false; clearTimeout(stopT); sh.classList.remove('rec'); const b = await cam.finish(); if (!trash) b.size ? edit(b) : toast('De video is niet gelukt. Probeer het opnieuw.'); }
+sh.onclick = e => { if (e.detail === 0) recording ? endRec() : snapPhoto(); }; sh.oncontextmenu = e => e.preventDefault();
+async function endRec(trash) { if (!recording) return; recording = down = false; clearTimeout(stopT); clearInterval(recI); $('hint').textContent = HINT; $('hint').classList.remove('on'); $('recBtn').textContent = '🎥'; $('recBtn').setAttribute('aria-pressed', false); $('recBtn').setAttribute('aria-label', 'Video opnemen'); sh.classList.remove('rec'); const b = await cam.finish(); if (!trash) b.size ? edit(b) : toast('De video is niet gelukt. Probeer het opnieuw.'); }
 $('gallery').onclick = () => $('file').click();
-$('file').onchange = run(async () => { const f = $('file').files[0]; $('file').value = ''; if (!f) return; let i; try { i = await createImageBitmap(f); } catch { throw new Error('Deze foto kan niet geopend worden.'); }
+$('file').onchange = run(async () => { const f = $('file').files[0]; $('file').value = ''; if (!f) return; if (f.type.startsWith('video')) return pickVideo(f); let i; try { i = await createImageBitmap(f); } catch { throw new Error('Deze foto kan niet geopend worden.'); }
   const k = Math.min(1, 1600 / Math.max(i.width, i.height)), c = document.createElement('canvas'); c.width = i.width * k; c.height = i.height * k; const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); x.drawImage(i, 0, 0, c.width, c.height); edit(await new Promise(r => c.toBlob(r, 'image/jpeg', .85)), true); });
+
+let work = null;
+async function pickVideo(f) {
+  toast('Video openen…'); const d = await inspect(f); T.hidden = true; if (d.ready) { d.close(); return edit(d.ready, true); }
+  if (!cam.mime) { d.close(); throw new Error('Deze video is te groot. Kies een kortere.'); } const long = !isFinite(d.sec) || d.sec > MAX_SEC, bar = el('div', 'bar2', el('i')), p = el('p', '', `Deze video wordt eerst kleiner gemaakt. Dat duurt net zo lang als de video zelf${isFinite(d.sec) ? ` (${secs(Math.min(d.sec, MAX_SEC))})` : ''}. Laat Spookie open.${long ? ' Alleen de eerste 3 minuten gaan mee.' : ''}`); bar.hidden = true;
+  const go = btn('cta', 'Beginnen', run(async () => { go.hidden = true; bar.hidden = false; const my = work = convert(d, cam.mime, n => { bar.firstChild.style.width = n * 100 + '%'; }); try { const b = await my.job; work = null; $('sheet').close(); if (!b.size) throw new Error('De video is niet gelukt. Probeer het opnieuw.'); edit(b, true); } catch (e) { work = null; if ($('sheet').open) $('sheet').close(); if (e.message !== 'stop') throw e; } }));
+  sheet('Video klaarmaken', p, bar, go, btn('link', 'Annuleren', () => $('sheet').close())); $('sheet').addEventListener('close', () => { work?.stop(); setTimeout(() => d.close(), 1000); }, { once: true });
+}
 
 // ---------- bewerken ----------
 let E = null; const COLORS = ['#ffffff', '#ff5a4d', '#ffc93c', '#43d17d', '#4fc3f7', '#1b1b1f'];
@@ -195,7 +208,8 @@ let V = null;
 function show(items, onEnd) { V = { items, i: 0, onEnd }; $('bars').replaceChildren(...items.map(() => el('i'))); $('view').hidden = false; syncCam(); step(0); }
 async function step(d) { if (!V) return; const n = V.i + d; if (n >= V.items.length) return endView(); V.i = Math.max(0, n); const it = V.items[V.i], my = V, tok = V.tok = {}; cancelAnimationFrame(V.raf); wipe();
   [...$('bars').children].forEach((b, i) => { b.className = i < V.i ? 'done' : i === V.i ? 'now' : ''; b.style.removeProperty('--p'); }); const p = who(it.author); $('vhead').replaceChildren(av(p.emoji), el('span', '', `${p.name} · ${ago(it.at)}`)); $('vfoot').replaceChildren(...(it.foot || []));
-  let url; try { const r = await fetch('/media/' + it.media); if (!r.ok) throw 0; url = URL.createObjectURL(await r.blob()); } catch { if (V === my && V.tok === tok) { toast('Deze snap is er niet meer.'); endView(); } return; }
+  let url; const slow = setTimeout(() => V?.tok === tok && toast('Laden…'), 1200); try { if (it.foot && it.mime.startsWith('video')) url = '/media/' + it.media; else { const r = await fetch('/media/' + it.media); if (!r.ok) throw 0; url = URL.createObjectURL(await r.blob()); } } catch { if (V === my && V.tok === tok) { toast('Deze snap is er niet meer.'); endView(); } return; }
+  finally { clearTimeout(slow); }
   if (V !== my || V.tok !== tok) return URL.revokeObjectURL(url); V.url = url; const m = visual(url, it.mime); m.loop = false; $('vstage').replaceChildren(m); if (it.caption) { const c = el('div', 'cap', it.caption); c.style.top = it.y * 100 + '%'; $('vstage').append(c); }
   it.onshow?.(); const video = m.tagName === 'VIDEO'; let t0 = 0; if (video) { m.onended = () => V?.tok === tok && step(1); m.onerror = () => toast('Deze video speelt niet af op dit toestel.'); m.play().catch(() => { m.muted = true; m.play().catch(() => {}); }); }
   const tick = t => { if (V !== my || V.tok !== tok) return; t0 ||= t; const dur = video ? 0 : 6000, k = video ? m.duration > 0 && isFinite(m.duration) ? m.currentTime / m.duration : 0 : $('sheet').open ? (t0 = t - V.at * dur, V.at) : (t - t0) / dur; V.at = k; $('bars').children[V.i].style.setProperty('--p', Math.min(100, k * 100) + '%'); if (!video && k >= 1) return step(1); V.raf = requestAnimationFrame(tick); }; V.raf = requestAnimationFrame(tick); }
@@ -215,7 +229,7 @@ const watchSpot = () => all('#spot article').forEach(a => { const v = a.querySel
 const moreSpot = run(async () => { if (spotBusy || spotEnd) return; spotBusy = true; try { const before = +($('spot').lastElementChild?.dataset.id || 0), list = await api('spotlight', { before }); if (tab !== 'spot') return; if (list.length < 12) spotEnd = true;
   for (const p of list) { const a = el('article'), m = visual('/media/' + p.media, p.mime), u = who(p.author); a.dataset.id = p.id; if (m.tagName === 'VIDEO') { m.preload = 'metadata'; m.muted = true; m.onclick = () => { sound = !sound; watchSpot(); toast(sound ? 'Geluid aan' : 'Geluid uit'); }; } else m.loading = 'lazy';
     const n = el('span', '', String(p.likes)), h = btn('round', p.liked ? '❤️' : '🤍', run(async () => { const r = await api('like', { id: p.id, on: !p.liked }); p.liked = !p.liked; h.textContent = p.liked ? '❤️' : '🤍'; h.setAttribute('aria-pressed', p.liked); h.style.background = '#10231fb3'; n.textContent = r.likes; }), 'Leuk vinden'), side = el('div', 'spside', el('div', '', h, n)); if (canDel(p)) side.append(btn('round', '🗑️', del(p, loadSpot), 'Verwijderen'));
-    a.append(m); if (p.caption) { const c = el('div', 'cap', p.caption); c.style.top = p.y * 100 + '%'; c.style.pointerEvents = 'none'; a.append(c); } a.append(el('div', 'spinfo', av(u.emoji), el('span', '', `${u.name} · ${ago(p.at)}`)), side); $('spot').append(a); spotIO.observe(a); }
+    a.append(m); if (p.caption) { const c = el('div', 'cap', p.caption); c.style.top = p.y * 100 + '%'; c.style.pointerEvents = 'none'; a.append(c); } if (m.tagName === 'VIDEO') { const s = el('input', 'seek'); s.type = 'range'; s.max = 1000; s.value = 0; s.hidden = true; s.setAttribute('aria-label', 'Doorspoelen'); m.ontimeupdate = () => { const ok = isFinite(m.duration) && m.duration > 8; s.hidden = !ok; if (ok && !s.busy) s.value = m.currentTime / m.duration * 1000; }; s.oninput = () => { s.busy = true; m.currentTime = s.value / 1000 * m.duration; }; s.onchange = () => { s.busy = false; }; a.append(s); } a.append(el('div', 'spinfo', av(u.emoji), el('span', '', `${u.name} · ${ago(p.at)}`)), side); $('spot').append(a); spotIO.observe(a); }
   if (!$('spot').children.length) { const d = el('div', 'empty', el('p', '', 'Spotlight is nog leeg. Zet er als eerste een foto of video op.')); d.append(btn('cta', 'Naar de camera', () => go('camera'))); $('spot').append(d); } } finally { spotBusy = false; } });
 
 // ---------- meldingen ----------

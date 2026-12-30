@@ -95,7 +95,7 @@ export class Camera {
   get mime() { return window.MediaRecorder && this.c.captureStream ? ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) : null; }
   record() {
     const s = this.c.captureStream(30); this.s.getAudioTracks().forEach(t => s.addTrack(t));
-    const r = this.rec = new MediaRecorder(s, { mimeType: this.mime, videoBitsPerSecond: 1.8e6 }), parts = [];
+    const r = this.rec = new MediaRecorder(s, { mimeType: this.mime, videoBitsPerSecond: 1.2e6, audioBitsPerSecond: 96000 }), parts = [];
     r.ondataavailable = e => e.data.size && parts.push(e.data);
     this.done = new Promise(ok => { r.onstop = () => { s.getVideoTracks().forEach(t => t.stop()); ok(new Blob(parts, { type: r.mimeType.split(';')[0] })); }; }); r.start(500);
   }
