@@ -1,122 +1,257 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { createHash, randomInt } from 'node:crypto';
+import { gzip } from 'node:zlib';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
+import { q, clean, purge } from './db.js';
 
-const PORT = process.env.PORT || 3000;
-const HISTORY = 200, DAYS = 30;
-const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
-const hash = s => createHash('sha256').update(s).digest('hex');
-const newCode = () => Array.from({ length: 12 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
-const text = (v, max) => typeof v === 'string' ? v.trim().slice(0, max) : '';
+const PORT = process.env.PORT || 3000, CODE = (process.env.FAMILY_CODE || '').toLowerCase();
+const MAX_FILE = 12e6, MAX_TOTAL = 350e6;
+const MIMES = ['image/jpeg', 'video/mp4', 'video/webm'];
+const kdf = promisify(scrypt), zip = promisify(gzip);
+const sha = s => createHash('sha256').update(s).digest('hex');
+const str = (v, max) => typeof v === 'string' ? v.trim().slice(0, max) : '';
+const int = v => Number.isSafeInteger(v) ? v : 0;
+class Fail extends Error { constructor(status, text) { super(text); this.status = status; } }
 
-// Opslag: Postgres als DATABASE_URL is ingesteld, anders alleen in het geheugen.
-async function openStore() {
-  if (!process.env.DATABASE_URL) {
-    console.warn('Geen DATABASE_URL: berichten verdwijnen bij een herstart.');
-    const rooms = new Map(); let id = 0;
-    return {
-      create: async (r, title) => { rooms.set(r, { title, msgs: [] }); },
-      room: async r => rooms.get(r),
-      history: async r => rooms.get(r).msgs,
-      add: async (r, m) => {
-        const msg = { id: ++id, ...m, at: Date.now() }, list = rooms.get(r).msgs;
-        list.push(msg); if (list.length > HISTORY) list.shift();
-        return msg;
-      }
-    };
-  }
-  const { default: pg } = await import('pg');
-  const db = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-  db.on('error', e => console.error('database', e.message));
-  await db.query(`create table if not exists chat_rooms(id text primary key, title text not null, created_at timestamptz not null default now());
-    create table if not exists chat_messages(id bigserial primary key, room_id text not null references chat_rooms(id) on delete cascade,
-      author text not null, name text not null, body text not null, created_at timestamptz not null default now());
-    create index if not exists chat_messages_room on chat_messages(room_id, id desc);`);
-  const clean = () => db.query(`delete from chat_messages where created_at < now() - make_interval(days => $1)`, [DAYS]).catch(e => console.error('opschonen', e.message));
-  clean(); setInterval(clean, 864e5).unref();
-  const row = m => ({ id: Number(m.id), who: m.author, name: m.name, body: m.body, at: +m.created_at });
-  return {
-    create: (r, title) => db.query('insert into chat_rooms(id,title) values($1,$2)', [r, title]),
-    room: async r => (await db.query('select title from chat_rooms where id=$1', [r])).rows[0],
-    history: async r => (await db.query('select * from chat_messages where room_id=$1 order by id desc limit $2', [r, HISTORY])).rows.reverse().map(row),
-    add: async (r, m) => row((await db.query('insert into chat_messages(room_id,author,name,body) values($1,$2,$3,$4) returning *', [r, m.who, m.name, m.body])).rows[0])
-  };
+// ---------- wachtwoorden en sessies ----------
+async function hashPass(p) { const s = randomBytes(16).toString('hex'); return s + ':' + (await kdf(p, s, 32)).toString('hex'); }
+async function checkPass(p, stored) { const [s, h] = stored.split(':'); return timingSafeEqual(await kdf(p, s, 32), Buffer.from(h, 'hex')); }
+const DUMMY = await hashPass(randomBytes(12).toString('hex'));
+const cookie = req => /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
+async function userOf(req) {
+  const sid = cookie(req); if (!sid) return null;
+  return (await q('select u.* from fam_sessions s join fam_users u on u.id=s.user_id where s.id=$1', [sha(sid)]))[0] || null;
+}
+async function login(req, res, id) {
+  const sid = randomBytes(32).toString('hex');
+  await q('insert into fam_sessions(id,user_id) values($1,$2)', [sha(sid), id]);
+  setCookie(req, res, sid, 180 * 86400);
+}
+function setCookie(req, res, v, age) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  res.setHeader('set-cookie', `sid=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure}`);
+}
+// Rem op raden: per sleutel een aantal pogingen per kwartier.
+const tries = new Map();
+setInterval(() => tries.clear(), 15 * 60e3).unref();
+function brake(key, max) { const n = (tries.get(key) || 0) + 1; tries.set(key, n); if (n > max) throw new Fail(429, 'Te veel pogingen. Probeer het over een kwartier opnieuw.'); }
+
+// ---------- live meldingen ----------
+const live = new Map();
+const push = (ids, m) => { const s = JSON.stringify(m); for (const id of ids) live.get(id)?.forEach(ws => ws.readyState === 1 && ws.send(s)); };
+const pushAll = m => push([...live.keys()], m);
+
+// ---------- media ----------
+const cache = new Map(); let cacheSize = 0;
+function drop(id) { const m = cache.get(id); if (m) { cacheSize -= m.data.length; cache.delete(id); } }
+async function media(id) {
+  if (cache.has(id)) return cache.get(id);
+  const m = (await q('select mime,data from fam_media where id=$1', [id]))[0];
+  if (m) { cache.set(id, m); cacheSize += m.data.length; for (const k of cache.keys()) { if (cacheSize < 50e6) break; drop(k); } }
+  return m;
+}
+function body(req, max) {
+  return new Promise((ok, no) => {
+    const parts = []; let n = 0;
+    req.on('data', d => { n += d.length; if (n > max) { no(new Fail(413, 'Dit bestand is te groot.')); req.resume(); req.removeAllListeners('data'); } else parts.push(d); });
+    req.on('end', () => ok(Buffer.concat(parts))); req.on('error', no); req.on('aborted', () => no(new Fail(400, 'Afgebroken.')));
+  });
 }
 
-const store = await openStore();
-const page = await readFile(new URL('./public/index.html', import.meta.url));
-const server = http.createServer((req, res) => {
+const posts = (me, where, args = []) => q(`select p.id,p.author,p.media_id media,p.mime,p.caption,p.caption_y y,p.created_at at,
+  exists(select 1 from fam_seen where post_id=p.id and user_id=$1) seen, exists(select 1 from fam_likes where post_id=p.id and user_id=$1) liked,
+  (select count(*) from fam_likes where post_id=p.id) likes from fam_posts p where ${where}`, [me, ...args]);
+const shape = m => ({ id: m.id, from: m.sender, to: m.receiver || 0, body: m.body, snap: m.snap, media: m.opened_at ? null : m.media_id, opened: !!m.opened_at, caption: m.opened_at ? '' : m.caption, y: m.caption_y, at: m.created_at });
+const ownOrAdmin = async (me, id) => {
+  const p = (await q('select * from fam_posts where id=$1', [int(id)]))[0];
+  if (!p) throw new Fail(404, 'Dit is al verwijderd.');
+  if (p.author !== me.id && !me.admin) throw new Fail(403, 'Dat mag niet.');
+  return p;
+};
+const mustAdmin = me => { if (!me.admin) throw new Fail(403, 'Alleen de beheerder kan dit.'); };
+
+const open = {
+  async register(b, req, res) {
+    brake('reg', 40);
+    if (!CODE || !timingSafeEqual(Buffer.from(sha(str(b.code, 60).toLowerCase())), Buffer.from(sha(CODE)))) throw new Fail(403, 'De familiecode klopt niet.');
+    const name = str(b.name, 20), pass = typeof b.password === 'string' ? b.password.slice(0, 200) : '';
+    if (name.length < 2) throw new Fail(400, 'Kies een naam van minstens 2 letters.');
+    if (pass.length < 8) throw new Fail(400, 'Kies een wachtwoord van minstens 8 tekens.');
+    const u = (await q(`insert into fam_users(name,pass,emoji,admin,group_read) values($1,$2,$3,not exists(select 1 from fam_users),(select coalesce(max(id),0) from fam_messages))
+      on conflict do nothing returning id`, [name, await hashPass(pass), str(b.emoji, 12) || '👻']))[0];
+    if (!u) throw new Fail(409, 'Die naam is al bezet.');
+    await login(req, res, u.id); pushAll({ t: 'state' });
+  },
+  async login(b, req, res) {
+    const name = str(b.name, 20).toLowerCase(); brake('in:' + name, 10); brake('in', 200);
+    const u = (await q('select id,pass from fam_users where lower(name)=$1', [name]))[0];
+    const good = await checkPass(typeof b.password === 'string' ? b.password.slice(0, 200) : '', u?.pass || DUMMY);
+    if (!u || !good) throw new Fail(401, 'Naam of wachtwoord klopt niet.');
+    tries.delete('in:' + name); await login(req, res, u.id);
+  }
+};
+
+const api = {
+  async logout(b, me, req, res) { await q('delete from fam_sessions where id=$1', [sha(cookie(req))]); setCookie(req, res, '', 0); },
+  async state(b, me) {
+    const [members, last, unread, group, stories] = await Promise.all([
+      q('select id,name,emoji,admin from fam_users order by lower(name)'),
+      q(`select distinct on (other) * from (select *, case when receiver is null then 0 when sender=$1 then receiver else sender end other
+         from fam_messages where receiver is null or sender=$1 or receiver=$1) x order by other, id desc`, [me.id]),
+      q(`select sender, count(*) n, bool_or(snap is not null) snap from fam_messages where receiver=$1 and opened_at is null group by sender`, [me.id]),
+      q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
+      posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
+    ]);
+    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin }, code: CODE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+  },
+  async chat(b, me) {
+    const w = int(b.with);
+    const rows = await q(w ? `select * from fam_messages where least(sender,receiver)=least($1::int,$2::int) and greatest(sender,receiver)=greatest($1::int,$2::int) order by id desc limit 150`
+      : `select * from fam_messages where receiver is null and $1::int is not null and $2::int=0 order by id desc limit 150`, [me.id, w]);
+    if (w) { if ((await q('update fam_messages set opened_at=now() where sender=$1 and receiver=$2 and snap is null and opened_at is null returning id', [w, me.id])).length) push([w], { t: 'chat', with: me.id }); }
+    else if (rows[0]) await q('update fam_users set group_read=greatest(group_read,$2) where id=$1', [me.id, rows[0].id]);
+    return rows.reverse().map(shape);
+  },
+  async message(b, me) {
+    const text = str(b.body, 1000), to = int(b.to); brake('msg' + me.id, 600);
+    if (!text) throw new Fail(400, 'Leeg bericht.');
+    if (to === me.id || (to && !(await q('select 1 from fam_users where id=$1', [to])).length)) throw new Fail(404, 'Deze persoon bestaat niet meer.');
+    await q('insert into fam_messages(sender,receiver,body) values($1,$2,$3)', [me.id, to || null, text]);
+    if (to) { push([to], { t: 'chat', with: me.id }); push([me.id], { t: 'chat', with: to }); } else pushAll({ t: 'chat', with: 0 });
+  },
+  async snap(b, me) {
+    const m = (await q('select id,mime from fam_media where id=$1 and owner=$2', [str(b.media, 64), me.id]))[0];
+    if (!m) throw new Fail(404, 'Upload niet gevonden. Probeer het opnieuw.');
+    const cap = str(b.caption, 120), y = Math.min(.9, Math.max(.1, Number(b.y) || .5));
+    const to = (await q('select id from fam_users where id=any($1::int[]) and id<>$2', [(Array.isArray(b.to) ? b.to : []).map(int).slice(0, 200), me.id])).map(r => r.id);
+    const kinds = ['story', 'spotlight'].filter(k => b[k] === true);
+    if (!to.length && !kinds.length) throw new Fail(400, 'Kies naar wie je dit stuurt.');
+    if (to.length) await q(`insert into fam_messages(sender,receiver,snap,media_id,caption,caption_y) select $1,unnest($2::int[]),$3,$4,$5,$6`, [me.id, to, m.mime, m.id, cap, y]);
+    for (const k of kinds) await q('insert into fam_posts(kind,author,media_id,mime,caption,caption_y) values($1,$2,$3,$4,$5,$6)', [k, me.id, m.id, m.mime, cap, y]);
+    push(to, { t: 'chat', with: me.id }); for (const id of to) push([me.id], { t: 'chat', with: id });
+    if (kinds.length) pushAll({ t: 'posts' });
+  },
+  async open(b, me) {
+    const m = (await q(`with old as (select id,media_id from fam_messages where id=$1 and receiver=$2 and snap is not null and opened_at is null for update)
+      update fam_messages f set opened_at=now(), media_id=null, caption='' from old where f.id=old.id returning f.sender, old.media_id media`, [int(b.id), me.id]))[0];
+    if (!m) return;
+    if (m.media) { if ((await purge(m.media)).length) drop(m.media); }
+    push([m.sender], { t: 'chat', with: me.id });
+  },
+  spotlight: (b, me) => posts(me.id, `p.kind='spotlight' and ($2::bigint=0 or p.id<$2) order by p.id desc limit 12`, [int(b.before)]),
+  async like(b, me) {
+    const id = int(b.id); if (!(await q('select 1 from fam_posts where id=$1', [id])).length) throw new Fail(404, 'Dit is al verwijderd.');
+    if (b.on) await q('insert into fam_likes values($1,$2) on conflict do nothing', [id, me.id]); else await q('delete from fam_likes where post_id=$1 and user_id=$2', [id, me.id]);
+    return (await q('select count(*) likes from fam_likes where post_id=$1', [id]))[0];
+  },
+  async seen(b, me) { await q('insert into fam_seen select id,$2 from fam_posts where id=$1 and author<>$2 on conflict do nothing', [int(b.id), me.id]); },
+  async viewers(b, me) { await ownOrAdmin(me, b.id); return (await q('select user_id from fam_seen where post_id=$1', [int(b.id)])).map(r => r.user_id); },
+  async remove(b, me) { const p = await ownOrAdmin(me, b.id); await q('delete from fam_posts where id=$1', [p.id]); if ((await purge(p.media_id)).length) drop(p.media_id); pushAll({ t: 'posts' }); },
+  async profile(b, me) { await q('update fam_users set emoji=$2 where id=$1', [me.id, str(b.emoji, 12) || '👻']); pushAll({ t: 'state' }); },
+  async password(b, me, req) {
+    brake('pw' + me.id, 10);
+    if (typeof b.next !== 'string' || b.next.length < 8) throw new Fail(400, 'Kies een wachtwoord van minstens 8 tekens.');
+    if (!await checkPass(String(b.old || '').slice(0, 200), me.pass)) throw new Fail(400, 'Je huidige wachtwoord klopt niet.');
+    await q('update fam_users set pass=$2 where id=$1', [me.id, await hashPass(b.next.slice(0, 200))]);
+    await q('delete from fam_sessions where user_id=$1 and id<>$2', [me.id, sha(cookie(req))]);
+  },
+  async reset(b, me) {
+    mustAdmin(me); const temp = randomBytes(5).toString('hex');
+    if (int(b.user) === me.id || !(await q('update fam_users set pass=$2 where id=$1 returning id', [int(b.user), await hashPass(temp)])).length) throw new Fail(400, 'Dat kan niet.');
+    await q('delete from fam_sessions where user_id=$1', [int(b.user)]); kick(int(b.user)); return { temp };
+  },
+  async kick(b, me) {
+    mustAdmin(me); const id = int(b.user); if (id === me.id) throw new Fail(400, 'Je kunt jezelf niet verwijderen.');
+    await q('delete from fam_users where id=$1', [id]); kick(id); cache.clear(); cacheSize = 0; pushAll({ t: 'state' }); pushAll({ t: 'posts' });
+  }
+};
+const kick = id => live.get(id)?.forEach(ws => ws.close());
+
+// ---------- bestanden ----------
+const MP = 'node_modules/@mediapipe/tasks-vision/';
+const files = {
+  '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
+  '/app.js': ['public/app.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
+  '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
+  '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
+  '/vendor/vision.mjs': [MP + 'vision_bundle.mjs', 'text/javascript', 1],
+  '/vendor/wasm.js': [MP + 'wasm/vision_wasm_internal.js', 'text/javascript', 1],
+  '/vendor/wasm.wasm': [MP + 'wasm/vision_wasm_internal.wasm', 'application/wasm', 1]
+};
+const loaded = new Map();
+const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
+const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+async function handle(req, res) {
   const path = req.url.split('?')[0];
+  res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
   if (path === '/health') return res.end('ok');
-  if (path !== '/') { res.statusCode = 404; return res.end('Niet gevonden'); }
-  res.writeHead(200, {
-    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'referrer-policy': 'no-referrer',
-    'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'x-robots-tag': 'noindex'
-  });
-  res.end(page);
-});
-
-const live = new Map(); // kamer -> verbonden sockets
-const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
-const cast = (room, m) => live.get(room)?.forEach(ws => send(ws, m));
-const online = room => cast(room, { t: 'online', n: new Set([...(live.get(room) || [])].map(w => w.who)).size });
-function leave(ws) {
-  const set = live.get(ws.room); if (!set) return;
-  set.delete(ws); if (!set.size) live.delete(ws.room); else online(ws.room);
-  ws.room = null;
-}
-
-const wss = new WebSocketServer({
-  server, path: '/ws', maxPayload: 16384,
-  verifyClient: ({ origin, req }) => { try { return new URL(origin).host === req.headers.host; } catch { return false; } }
-});
-
-async function handle(ws, m) {
-  if (m.t === 'create' || m.t === 'join') {
-    const name = text(m.name, 24), key = text(m.key, 64);
-    if (!name || key.length < 16) return send(ws, { t: 'error', text: 'Vul eerst je naam in.' });
-    let code = text(m.code, 40).toLowerCase(), title;
-    if (m.t === 'create') {
-      if (ws.made++ >= 3) return send(ws, { t: 'error', text: 'Te veel kamers gemaakt. Probeer het later opnieuw.' });
-      code = newCode(); title = text(m.title, 40) || 'Onze chat';
-      await store.create(hash(code), title);
-    } else {
-      title = (await store.room(hash(code)))?.title;
-      if (!title) return send(ws, { t: 'error', gone: true, text: 'Deze kamer bestaat niet. Controleer de code.' });
-    }
-    leave(ws);
-    // Het publieke id is een hash per kamer; de sleutel van de browser blijft geheim.
-    const room = hash(code);
-    ws.name = name; ws.who = hash(key + room).slice(0, 12); ws.room = room;
-    if (!live.has(room)) live.set(room, new Set());
-    live.get(room).add(ws);
-    send(ws, { t: 'joined', code, title, me: ws.who, msgs: await store.history(room) });
-    online(room);
-  } else if (m.t === 'say' && ws.room) {
-    const body = text(m.body, 1000), room = ws.room; if (!body) return;
-    const now = Date.now(); ws.times = ws.times.filter(t => now - t < 10000);
-    if (ws.times.length >= 10) return send(ws, { t: 'error', back: body, text: 'Rustig aan, wacht een paar seconden.' });
-    ws.times.push(now);
-    cast(room, { t: 'msg', m: await store.add(room, { who: ws.who, name: ws.name, body }) });
+  if (files[path] && (req.method === 'GET' || req.method === 'HEAD')) {
+    const f = await load(path);
+    res.setHeader('etag', f.tag); res.setHeader('cache-control', files[path][2] ? 'public, max-age=604800' : 'no-cache');
+    if (req.headers['if-none-match'] === f.tag) { res.statusCode = 304; return res.end(); }
+    res.writeHead(200, { 'content-type': files[path][1], 'content-encoding': 'gzip', 'content-length': f.gz.length, 'content-security-policy': CSP, 'x-robots-tag': 'noindex', 'permissions-policy': 'camera=(self), microphone=(self), geolocation=()' });
+    return res.end(req.method === 'HEAD' ? undefined : f.gz);
   }
+  if (path.startsWith('/media/') && req.method === 'GET') {
+    const me = await userOf(req), id = path.slice(7);
+    const may = me && (await q(`select exists(select 1 from fam_posts where media_id=$1 and (kind='spotlight' or created_at > now() - interval '24 hours')) post,
+      exists(select 1 from fam_messages where media_id=$1 and receiver=$2 and opened_at is null) snap`, [id, me.id]))[0];
+    const m = (may?.post || may?.snap) && await media(id);
+    if (!m) throw new Fail(404, 'Niet gevonden');
+    // Safari speelt video alleen af als de server stukken (Range) kan sturen.
+    const size = m.data.length, r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    let a = 0, z = size - 1;
+    if (r && (r[1] || r[2])) { if (r[1]) { a = +r[1]; if (r[2]) z = Math.min(z, +r[2]); } else a = Math.max(0, size - +r[2]); if (a > z) { res.setHeader('content-range', `bytes */${size}`); throw new Fail(416, 'Range'); } res.statusCode = 206; res.setHeader('content-range', `bytes ${a}-${z}/${size}`); }
+    res.setHeader('content-type', m.mime); res.setHeader('content-length', z - a + 1); res.setHeader('accept-ranges', 'bytes');
+    res.setHeader('cache-control', may.post ? 'private, max-age=86400' : 'no-store');
+    return res.end(m.data.subarray(a, z + 1));
+  }
+  if (path.startsWith('/api/') && req.method === 'POST') {
+    let same = false; try { same = new URL(req.headers.origin).host === req.headers.host; } catch {}
+    if (!same) throw new Fail(403, 'Geweigerd.');
+    const name = path.slice(5);
+    if (name === 'media') {
+      const me = await userOf(req); if (!me) throw new Fail(401, 'Log opnieuw in.');
+      brake('up' + me.id, 60);
+      const mime = (req.headers['content-type'] || '').split(';')[0]; if (!MIMES.includes(mime)) throw new Fail(415, 'Dit soort bestand kan niet.');
+      const data = await body(req, MAX_FILE); if (!data.length) throw new Fail(400, 'Leeg bestand.');
+      if (+(await q('select coalesce(sum(size),0)::bigint n from fam_media'))[0].n + data.length > MAX_TOTAL) throw new Fail(507, 'De opslag is vol. Verwijder eerst oude Spotlights.');
+      const id = randomBytes(16).toString('hex');
+      await q('insert into fam_media(id,owner,mime,data,size) values($1,$2,$3,$4,$5)', [id, me.id, mime, data, data.length]);
+      return json(res, { id });
+    }
+    let b; try { b = JSON.parse((await body(req, 20000)).toString() || '{}'); } catch (e) { throw e instanceof Fail ? e : new Fail(400, 'Ongeldig verzoek.'); }
+    if (!b || typeof b !== 'object') throw new Fail(400, 'Ongeldig verzoek.');
+    if (Object.hasOwn(open, name)) return json(res, await open[name](b, req, res) || {});
+    if (Object.hasOwn(api, name)) { const me = await userOf(req); if (!me) throw new Fail(401, 'Log opnieuw in.'); return json(res, await api[name](b, me, req, res) ?? {}); }
+  }
+  throw new Fail(404, 'Niet gevonden');
 }
+const json = (res, v) => { res.setHeader('content-type', 'application/json'); res.setHeader('cache-control', 'no-store'); res.end(JSON.stringify(v)); };
 
-wss.on('connection', ws => {
-  Object.assign(ws, { alive: true, made: 0, times: [], room: null });
-  let queue = Promise.resolve(), waiting = 0;
-  ws.on('pong', () => { ws.alive = true; });
-  ws.on('error', () => {});
-  ws.on('close', () => { queue = queue.then(() => leave(ws)); });
-  ws.on('message', raw => {
-    let m; try { m = JSON.parse(raw); } catch { return; }
-    if (!m || typeof m !== 'object') return;
-    if (++waiting > 30) return ws.terminate();
-    queue = queue.then(() => handle(ws, m)).catch(e => {
-      console.error(e.message);
-      send(ws, { t: 'error', back: m.t === 'say' ? text(m.body, 1000) : undefined, text: 'Er ging iets mis. Probeer het opnieuw.' });
-    }).finally(() => { waiting--; });
-  });
+const server = http.createServer((req, res) => handle(req, res).catch(e => {
+  if (!e.status) console.error(req.url.split('?')[0], e);
+  if (res.headersSent) return res.destroy();
+  res.statusCode = e.status || 500; json(res, { error: e.status ? e.message : 'Er ging iets mis. Probeer het opnieuw.' });
+}));
+const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+server.on('upgrade', async (req, sock, head) => {
+  sock.on('error', () => {});
+  try {
+    if (req.url !== '/ws' || new URL(req.headers.origin).host !== req.headers.host) return sock.destroy();
+    const me = await userOf(req); if (!me) return sock.destroy();
+    wss.handleUpgrade(req, sock, head, ws => {
+      ws.alive = true; ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
+      if (!live.has(me.id)) live.set(me.id, new Set()); live.get(me.id).add(ws);
+      ws.on('close', () => { const s = live.get(me.id); s?.delete(ws); if (!s?.size) live.delete(me.id); });
+    });
+  } catch { sock.destroy(); }
 });
 setInterval(() => wss.clients.forEach(ws => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 30000);
-server.listen(PORT, () => console.log('Spookie Chat op poort ' + PORT));
+const tidy = () => clean().catch(e => console.error('opschonen', e.message));
+tidy(); setInterval(tidy, 3600e3);
+if (!CODE) console.warn('Geen FAMILY_CODE: niemand kan een account maken.');
+server.listen(PORT, () => console.log('Spookie op poort ' + PORT));

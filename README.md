@@ -1,8 +1,11 @@
-# Spookie Chat
+# Spookie
 
-Een kleine chatsite: maak een kamer, deel de link en chat live.
+Een besloten foto- en chatapp voor één familie: camera met filters, snaps die je één keer kunt bekijken, verhalen (24 uur), Spotlight en chat.
 
     npm install
-    npm start
+    DATABASE_URL=postgres://... FAMILY_CODE=... npm start
 
-Zet `DATABASE_URL` (Postgres) om berichten te bewaren. Zonder die variabele staan ze alleen in het geheugen. Berichten worden na 30 dagen verwijderd.
+- `DATABASE_URL`: Postgres, bewaart accounts, berichten en media.
+- `FAMILY_CODE`: nodig om een account te maken. Het eerste account wordt beheerder.
+
+Gezichtsherkenning voor de filters (MediaPipe, Apache 2.0) draait volledig in de browser.

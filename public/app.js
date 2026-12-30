@@ -1,0 +1,166 @@
+import { Camera, FILTERS } from '/camera.js';
+const $ = i => document.getElementById(i), all = s => [...document.querySelectorAll(s)];
+const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
+const btn = (cls, txt, fn, label) => { const b = el('button', cls, txt); b.type = 'button'; b.onclick = fn; if (label) b.setAttribute('aria-label', label); return b; };
+let S = null, tab = 'camera', chat = null, target = null, tt;
+function toast(t) { const b = $('toast'); b.textContent = t; b.hidden = false; ($('sheet').open ? $('sheet') : document.body).append(b); clearTimeout(tt); tt = setTimeout(() => { b.hidden = true; }, 3500); }
+async function api(name, data = {}, raw) {
+  let r; try { r = await fetch('/api/' + name, { method: 'POST', headers: { 'content-type': raw ? raw.type : 'application/json' }, body: raw || JSON.stringify(data) }); } catch { throw new Error('Geen verbinding. Probeer het opnieuw.'); }
+  const j = await r.json().catch(() => ({ error: 'Er ging iets mis. Probeer het opnieuw.' }));
+  if (r.status === 401 && S) { S = null; ws?.close(); location.reload(); }
+  if (!r.ok) throw new Error(j.error); return j;
+}
+const run = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message || 'Er ging iets mis.'); } };
+const who = id => S.members.find(m => m.id === id) || { id, name: 'Iemand', emoji: '👻' };
+const av = (e, c = '') => el('span', 'av ' + c, e);
+const ago = d => { const m = Math.max(0, (Date.now() - new Date(d)) / 6e4); return m < 1 ? 'net' : m < 60 ? `${m | 0} min` : m < 1440 ? `${m / 60 | 0} u` : `${m / 1440 | 0} d`; };
+
+// ---------- inloggen ----------
+let reg = false; const invited = decodeURIComponent(location.hash.slice(1));
+function auth(r) {
+  reg = r; $('auth').hidden = false; $('app').hidden = true; $('regOnly').hidden = !r; $('abtn').textContent = r ? 'Account maken' : 'Inloggen';
+  $('authText').textContent = r ? 'Alleen voor onze familie. Maak een account met de familiecode.' : 'Welkom terug.'; $('aswitch').textContent = r ? 'Ik heb al een account' : 'Ik ben nieuw hier'; $('apass').autocomplete = r ? 'new-password' : 'current-password';
+}
+$('aswitch').onclick = () => auth(!reg); $('acode').value = invited;
+$('fauth').onsubmit = run(async e => {
+  e.preventDefault(); $('abtn').disabled = true;
+  try { await api(reg ? 'register' : 'login', { name: $('aname').value, password: $('apass').value, code: $('acode').value }); history.replaceState(null, '', '/'); $('apass').value = ''; await boot(); if (reg) profile(); } finally { $('abtn').disabled = false; }
+});
+async function boot() {
+  try { S = await api('state'); } catch (e) { if (e.message.startsWith('Log')) return auth(!!invited); $('auth').hidden = false; auth(false); return toast(e.message); }
+  $('auth').hidden = true; $('app').hidden = false; render(); go('camera'); connect();
+}
+
+// ---------- live ----------
+let ws, wait = 1000, rt;
+function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; refresh(); };
+  ws.onmessage = e => { const m = JSON.parse(e.data); refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
+  ws.onclose = () => { if (S) { refresh(); setTimeout(connect, wait); wait = Math.min(20000, wait * 2); } }; }
+function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); } } catch {} }, 150); }
+
+// ---------- navigatie ----------
+const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camStatus').hidden = !t; });
+const camOn = () => !!S && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
+let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(true); cam.stop(); } was = on; }
+document.addEventListener('visibilitychange', () => { syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
+function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
+all('#nav button').forEach(b => { b.onclick = () => go(b.dataset.v); });
+all('[data-close]').forEach(b => { b.onclick = () => { $(b.dataset.close).hidden = true; chat = null; refresh(); syncCam(); }; });
+
+function render() {
+  $('meBtn').textContent = S.me.emoji;
+  const unread = Object.fromEntries(S.unread.map(u => [u.sender, u])), last = Object.fromEntries(S.last.map(m => [m.other, m]));
+  const n = S.unread.reduce((a, u) => a + u.n, S.group); badge('chats', n);
+  const others = S.members.filter(m => m.id !== S.me.id).sort((a, b) => new Date(last[b.id]?.at || 0) - new Date(last[a.id]?.at || 0));
+  const line = (m, u) => { if (u?.snap) return 'Nieuwe snap'; if (!m) return 'Zeg hallo'; const mine = m.from === S.me.id, p = !m.to && !mine ? who(m.from).name + ': ' : mine ? 'Jij: ' : ''; return (m.snap ? mine ? m.opened ? 'Snap geopend' : 'Snap verstuurd' : 'Snap bekeken' : p + m.body) + ' · ' + ago(m.at); };
+  const row = (id, e, name, m, u) => { const c = u?.n; return fill(btn('row' + (c ? ' new' : ''), '', () => openChat(id)), av(e), el('span', '', el('strong', '', name), el('small', '', line(m, u))), c ? el('span', 'badge', String(c)) : null); };
+  $('chatList').replaceChildren(row(0, '🏠', 'Hele familie', last[0], { n: S.group }), ...others.map(m => row(m.id, m.emoji, m.name, last[m.id], unread[m.id])));
+  if (!others.length) { const d = el('div', 'empty', el('p', '', 'Je bent hier nog alleen. Stuur je familie de uitnodiging.')); d.append(btn('cta', 'Mensen toevoegen', invite)); $('chatList').append(d); }
+  // verhalen
+  const by = new Map(); for (const p of S.stories) by.set(p.author, [...(by.get(p.author) || []), p]);
+  const mine = by.get(S.me.id), rest = [...by].filter(([a]) => a !== S.me.id).sort((a, b) => a[1].every(p => p.seen) - b[1].every(p => p.seen)); badge('stories', rest.filter(([, l]) => l.some(p => !p.seen)).length);
+  const sr = (id, l) => fill(btn('row', '', () => story(id, l)), av(who(id).emoji, id !== S.me.id && l.some(p => !p.seen) ? 'ring' : 'old'), el('span', '', el('strong', '', id === S.me.id ? 'Mijn verhaal' : who(id).name), el('small', '', ago(l.at(-1).at) + ' · ' + l.length + (l.length === 1 ? ' snap' : ' snaps'))));
+  $('storyList').replaceChildren(mine ? sr(S.me.id, mine) : fill(btn('row', '', () => go('camera')), av('➕'), el('span', '', el('strong', '', 'Mijn verhaal'), el('small', '', 'Zet er iets op, 24 uur te zien'))), ...rest.map(([a, l]) => sr(a, l)));
+  if (!rest.length) $('storyList').append(el('p', 'empty', 'Nog geen verhalen van je familie.'));
+}
+const fill = (b, ...k) => { b.replaceChildren(...k.filter(Boolean)); return b; };
+const badge = (v, n) => { const b = document.querySelector(`#nav [data-v=${v}] b`); b.hidden = !n; b.textContent = n > 99 ? '99+' : n; };
+
+// ---------- camera ----------
+FILTERS.forEach(([name, icon], i) => { const b = btn('', icon, () => { cam.pick(i); $('fname').textContent = i ? name : ''; all('#filters button').forEach((x, j) => x.setAttribute('aria-checked', i === j)); b.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); }, name); b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', !i); $('filters').append(b); });
+$('flip').onclick = () => cam.flip(); $('meBtn').onclick = () => profile();
+let recording = false, hold, stopT, down = false; const sh = $('shutter');
+const snapPhoto = run(async () => { if (!cam.s) return toast('De camera staat nog niet aan.'); edit(await cam.photo()); });
+sh.onpointerdown = e => { if (e.button) return; down = true; sh.setPointerCapture(e.pointerId); hold = setTimeout(() => { if (!cam.s) return; if (!cam.mime) return toast('Video opnemen kan niet in deze browser.'); try { cam.record(); } catch { return toast('Video opnemen lukt niet op dit toestel.'); } recording = true; sh.classList.add('rec'); stopT = setTimeout(() => endRec(), 10000); }, 350); };
+sh.onpointerup = () => { if (!down) return; down = false; clearTimeout(hold); if (recording) endRec(); else snapPhoto(); };
+sh.onpointercancel = () => { down = false; clearTimeout(hold); if (recording) endRec(); };
+sh.onclick = e => { if (e.detail === 0) snapPhoto(); }; sh.oncontextmenu = e => e.preventDefault();
+async function endRec(trash) { if (!recording) return; recording = down = false; clearTimeout(stopT); sh.classList.remove('rec'); const b = await cam.finish(); if (!trash) b.size ? edit(b) : toast('De video is niet gelukt. Probeer het opnieuw.'); }
+$('gallery').onclick = () => $('file').click();
+$('file').onchange = run(async () => { const f = $('file').files[0]; $('file').value = ''; if (!f) return; let i; try { i = await createImageBitmap(f); } catch { throw new Error('Deze foto kan niet geopend worden.'); }
+  const k = Math.min(1, 1600 / Math.max(i.width, i.height)), c = document.createElement('canvas'); c.width = i.width * k; c.height = i.height * k; const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); x.drawImage(i, 0, 0, c.width, c.height); edit(await new Promise(r => c.toBlob(r, 'image/jpeg', .85)), true); });
+
+// ---------- bewerken ----------
+let E = null; const COLORS = ['#ffffff', '#ff5a4d', '#ffc93c', '#43d17d', '#4fc3f7', '#1b1b1f'];
+const visual = (src, mime, fit) => { const m = el(mime.startsWith('video') ? 'video' : 'img', 'fill'); if (m.tagName === 'VIDEO') { m.playsInline = true; m.loop = true; } else m.alt = 'Snap'; if (fit) m.style.objectFit = 'contain'; m.src = src; return m; };
+function edit(blob, fit) {
+  const url = URL.createObjectURL(blob), m = visual(url, blob.type, fit), pen = el('canvas', 'pen'); E = { blob, url, m, pen, lines: [], color: COLORS[1], drawing: false, y: .5, cap: null };
+  $('stage').replaceChildren(m, pen); $('edit').hidden = false; $('colors').hidden = $('eUndo').hidden = true; $('ePen').hidden = m.tagName === 'VIDEO'; $('ePen').setAttribute('aria-pressed', false); syncCam();
+  $('eNext').textContent = target ? 'Stuur naar ' + who(target).name : 'Versturen naar…'; if (m.play) m.play().catch(() => { m.muted = true; m.play().catch(() => {}); });
+  pen.width = pen.clientWidth * 2; pen.height = pen.clientHeight * 2; pen.style.pointerEvents = 'none';
+  const at = e => { const r = pen.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+  pen.onpointerdown = e => { pen.setPointerCapture(e.pointerId); E.lines.push({ c: E.color, p: [at(e)] }); E.down = true; paint(); }; pen.onpointermove = e => { if (E?.down) { E.lines.at(-1).p.push(at(e)); paint(); } }; pen.onpointerup = pen.onpointercancel = () => { if (E) E.down = false; $('eUndo').hidden = !E?.lines.length; };
+}
+function strokes(x, w, h, off = [0, 0], s = [w, h]) { x.lineCap = x.lineJoin = 'round'; for (const l of E.lines) { x.strokeStyle = l.c; x.lineWidth = s[0] * .018; x.beginPath(); l.p.forEach((p, i) => x[i ? 'lineTo' : 'moveTo'](off[0] + p[0] * s[0], off[1] + p[1] * s[1])); if (l.p.length === 1) x.lineTo(off[0] + l.p[0][0] * s[0] + .1, off[1] + l.p[0][1] * s[1]); x.stroke(); } }
+const paint = () => { const c = E.pen, x = c.getContext('2d'); x.clearRect(0, 0, c.width, c.height); strokes(x, c.width, c.height); };
+COLORS.forEach((c, i) => { const b = btn('', '', () => { E.color = c; all('#colors button').forEach(x => x.setAttribute('aria-pressed', x === b)); }, 'Kleur ' + (i + 1)); b.style.background = c; b.setAttribute('aria-pressed', i === 1); $('colors').append(b); });
+$('ePen').onclick = () => { E.drawing = !E.drawing; $('ePen').setAttribute('aria-pressed', E.drawing); $('colors').hidden = !E.drawing; E.pen.style.pointerEvents = E.drawing ? 'auto' : 'none'; all('#colors button').forEach((b, i) => b.setAttribute('aria-pressed', COLORS[i] === E.color)); };
+$('eUndo').onclick = () => { E.lines.pop(); paint(); $('eUndo').hidden = !E.lines.length; };
+$('eText').onclick = () => { if (!E.cap) { const i = E.cap = el('input', 'cap'); i.maxLength = 120; i.setAttribute('aria-label', 'Tekst op je snap'); i.style.top = '50%'; let y0;
+  i.onpointerdown = e => { y0 = e.clientY; }; i.onpointermove = e => { if (y0 == null || !e.buttons || Math.abs(e.clientY - y0) < 6) return; i.setPointerCapture(e.pointerId); const r = $('stage').getBoundingClientRect(); E.y = Math.min(.85, Math.max(.15, (e.clientY - r.top) / r.height)); i.style.top = E.y * 100 + '%'; }; i.onpointerup = () => { y0 = null; };
+  i.onkeydown = e => { if (e.key === 'Enter') i.blur(); }; i.onblur = () => { if (!i.value.trim()) { i.remove(); if (E) E.cap = null; } }; $('stage').append(i); } E.cap.focus(); };
+function closeEdit() { if (!E) return; E.m.pause?.(); URL.revokeObjectURL(E.url); E = null; $('stage').replaceChildren(); $('edit').hidden = true; syncCam(); }
+$('eClose').onclick = () => { closeEdit(); };
+async function bake() { if (!E.lines.length) return E.blob; const m = E.m, r = E.pen.getBoundingClientRect(), c = document.createElement('canvas'), w = c.width = m.naturalWidth, h = c.height = m.naturalHeight, x = c.getContext('2d'); x.drawImage(m, 0, 0);
+  const k = (m.style.objectFit === 'contain' ? Math.max : Math.min)(w / r.width, h / r.height), s = [r.width * k, r.height * k]; strokes(x, w, h, [(w - s[0]) / 2, (h - s[1]) / 2], s); return new Promise(ok => c.toBlob(ok, 'image/jpeg', .87)); }
+let sending = false; async function deliver(to, story, spotlight) { if (sending) return; sending = true; toast('Versturen…');
+  try { const caption = E.cap?.value.trim() || '', y = E.y, { id } = await api('media', 0, await bake()); await api('snap', { media: id, to, story, spotlight, caption, y }); $('sheet').close(); closeEdit(); const back = target; target = null; toast('Verstuurd'); refresh(); if (back) openChat(back); } finally { sending = false; } }
+$('eNext').onclick = run(async () => { if (target) return deliver([target], false, false); const pick = new Set();
+  const row = (k, e, n, sub) => { const b = fill(btn('row', '', () => { pick.has(k) ? pick.delete(k) : pick.add(k); b.setAttribute('aria-checked', pick.has(k)); send.disabled = !pick.size; }), av(e), el('span', '', el('strong', '', n), sub ? el('small', '', sub) : null), el('span', 'check')); b.setAttribute('role', 'checkbox'); b.setAttribute('aria-checked', false); return b; };
+  const others = S.members.filter(m => m.id !== S.me.id), people = others.map(m => row(m.id, m.emoji, m.name)), send = btn('cta', 'Versturen', run(async () => { send.disabled = true; try { await deliver([...pick].filter(Number.isInteger), pick.has('story'), pick.has('spot')); } finally { send.disabled = !pick.size; } })); send.disabled = true;
+  sheet('Versturen naar', row('story', '🌙', 'Mijn verhaal', 'De familie ziet het 24 uur'), row('spot', '🔦', 'Spotlight', 'Blijft staan voor de hele familie'), el('h3', '', 'Eén keer te bekijken door'), ...(people.length ? people : [el('p', '', 'Nog niemand. Nodig eerst je familie uit.')]), people.length > 1 ? btn('small', 'Iedereen kiezen', () => people.forEach(b => b.getAttribute('aria-checked') === 'false' && b.click())) : null, el('div', 'stick', send)); send.style.width = '100%'; });
+function sheet(title, ...k) { const d = $('sheet'); d.replaceChildren(el('h2', '', title), ...k.filter(Boolean)); if (!d.open) d.showModal(); d.scrollTop = 0; }
+$('sheet').onclick = e => { if (e.target === $('sheet') && e.clientY < $('sheet').getBoundingClientRect().top) $('sheet').close(); }; $('sheet').onclose = () => document.body.append($('toast'));
+
+// ---------- chat ----------
+const openChat = run(async id => { chat = id; $('chatName').textContent = id ? who(id).name : 'Hele familie'; $('chatCam').hidden = !id; $('msgs').replaceChildren(); $('chat').hidden = false; syncCam(); await loadChat(); });
+async function loadChat() { const id = chat, list = await api('chat', { with: id }); if (chat !== id) return; const M = $('msgs'), low = !M.children.length || M.scrollHeight - M.scrollTop - M.clientHeight < 140; let prev;
+  M.replaceChildren(...list.map(m => { const mine = m.from === S.me.id, t = el('time', '', new Date(m.at).toLocaleString('nl', { ...(Date.now() - new Date(m.at) > 72e6 && { day: 'numeric', month: 'short' }), hour: '2-digit', minute: '2-digit' })); let b;
+    if (m.snap) { const what = m.snap.startsWith('video') ? 'video' : 'foto'; if (!mine && m.media) { b = btn('b snap open', '', () => openSnap(m)); b.append(`Tik om de ${what} te bekijken`, t); } else b = el('div', 'b snap' + (mine ? ' ik' : ''), mine ? m.opened ? '👀 Geopend' : `📤 ${what === 'video' ? 'Video' : 'Foto'} verstuurd` : 'Snap bekeken', t); }
+    else { b = el('div', 'b' + (mine ? ' ik' : '')); if (!id && !mine && prev !== m.from) b.append(el('b', '', who(m.from).name)); b.append(m.body, t); } prev = m.from; return b; }));
+  if (!list.length) M.append(el('p', 'empty', id ? 'Nog geen berichten. Stuur een snap of zeg hallo.' : 'Hier praat je met de hele familie.')); if (low) M.scrollTop = 1e9; refresh(); }
+$('say').onsubmit = run(async e => { e.preventDefault(); const t = $('text'), v = t.value.trim(), id = chat; if (!v) return; t.value = ''; grow(); try { await api('message', { to: id, body: v }); await loadChat(); $('msgs').scrollTop = 1e9; } catch (x) { if (!t.value) t.value = v; throw x; } });
+const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.height = t.scrollHeight + 4 + 'px'; }; $('text').oninput = grow; $('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) { e.preventDefault(); $('say').requestSubmit(); } };
+$('chatCam').onclick = () => { const t = chat; chat = null; $('chat').hidden = true; go('camera'); target = t; toast('Maak een snap voor ' + who(t).name); };
+
+// ---------- bekijken ----------
+let V = null;
+function show(items, onEnd) { V = { items, i: 0, onEnd }; $('bars').replaceChildren(...items.map(() => el('i'))); $('view').hidden = false; syncCam(); step(0); }
+async function step(d) { if (!V) return; const n = V.i + d; if (n >= V.items.length) return endView(); V.i = Math.max(0, n); const it = V.items[V.i], my = V, tok = V.tok = {}; cancelAnimationFrame(V.raf); wipe();
+  [...$('bars').children].forEach((b, i) => { b.className = i < V.i ? 'done' : i === V.i ? 'now' : ''; b.style.removeProperty('--p'); }); const p = who(it.author); $('vhead').replaceChildren(av(p.emoji), el('span', '', `${p.name} · ${ago(it.at)}`)); $('vfoot').replaceChildren(...(it.foot || []));
+  let url; try { const r = await fetch('/media/' + it.media); if (!r.ok) throw 0; url = URL.createObjectURL(await r.blob()); } catch { if (V === my && V.tok === tok) { toast('Deze snap is er niet meer.'); endView(); } return; }
+  if (V !== my || V.tok !== tok) return URL.revokeObjectURL(url); V.url = url; const m = visual(url, it.mime); m.loop = false; $('vstage').replaceChildren(m); if (it.caption) { const c = el('div', 'cap', it.caption); c.style.top = it.y * 100 + '%'; $('vstage').append(c); }
+  it.onshow?.(); const video = m.tagName === 'VIDEO'; let t0 = 0; if (video) { m.onended = () => V?.tok === tok && step(1); m.onerror = () => toast('Deze video speelt niet af op dit toestel.'); m.play().catch(() => { m.muted = true; m.play().catch(() => {}); }); }
+  const tick = t => { if (V !== my || V.tok !== tok) return; t0 ||= t; const dur = video ? 0 : 6000, k = video ? m.duration > 0 && isFinite(m.duration) ? m.currentTime / m.duration : 0 : $('sheet').open ? (t0 = t - V.at * dur, V.at) : (t - t0) / dur; V.at = k; $('bars').children[V.i].style.setProperty('--p', Math.min(100, k * 100) + '%'); if (!video && k >= 1) return step(1); V.raf = requestAnimationFrame(tick); }; V.raf = requestAnimationFrame(tick); }
+function wipe() { all('#vstage video').forEach(v => v.pause()); $('vstage').replaceChildren(); if (V?.url) { URL.revokeObjectURL(V.url); V.url = null; } }
+function endView() { if (!V) return; cancelAnimationFrame(V.raf); wipe(); const f = V.onEnd; V = null; $('view').hidden = true; syncCam(); refresh(); f?.(); }
+document.querySelector('.next').onclick = () => step(1); document.querySelector('.prev').onclick = () => step(-1); $('vClose').onclick = endView; addEventListener('keydown', e => { if (!V || $('sheet').open) return; if (e.key === 'Escape') endView(); if (e.key === 'ArrowRight') step(1); if (e.key === 'ArrowLeft') step(-1); });
+const openSnap = m => show([{ author: m.from, at: m.at, media: m.media, mime: m.snap, caption: m.caption, y: m.y, onshow: () => api('open', { id: m.id }).catch(() => {}) }], () => chat != null && loadChat().catch(() => {}));
+const canDel = p => p.author === S.me.id || S.me.admin;
+const del = (p, after) => run(async () => { if (!confirm('Dit bericht verwijderen?')) return; await api('remove', { id: p.id }); after(); toast('Verwijderd'); });
+function story(id, l) { const first = l.findIndex(p => !p.seen), order = id === S.me.id || first < 1 ? l : [...l.slice(first)];
+  show(order.map(p => ({ ...p, onshow: () => p.author !== S.me.id && !p.seen && api('seen', { id: p.id }).catch(() => {}), foot: [p.author === S.me.id ? btn('small', '👀 Gezien door', run(async () => { const v = await api('viewers', { id: p.id }); sheet('Gezien door', ...(v.length ? v.map(u => el('div', 'row', av(who(u).emoji), el('span', '', el('strong', '', who(u).name)))) : [el('p', '', 'Nog niemand.')]), btn('cta', 'Sluiten', () => $('sheet').close())); })) : null, canDel(p) ? btn('small', '🗑️ Verwijderen', del(p, endView)) : null].filter(Boolean) }))); }
+
+// ---------- spotlight ----------
+let spotIO, spotEnd, spotBusy, sound = false;
+async function loadSpot() { spotIO?.disconnect(); $('spot').replaceChildren(); spotEnd = false; spotBusy = false; spotIO = new IntersectionObserver(es => es.forEach(e => { e.target.on = e.intersectionRatio > .6; watchSpot(); if (e.target.on && e.target === $('spot').lastElementChild) moreSpot(); }), { root: $('spot'), threshold: [0, .6, 1] }); await moreSpot(); }
+const watchSpot = () => all('#spot article').forEach(a => { const v = a.querySelector('video'); if (!v) return; if (a.on && !document.hidden) { v.muted = !sound; v.play().catch(() => {}); } else v.pause(); });
+const moreSpot = run(async () => { if (spotBusy || spotEnd) return; spotBusy = true; try { const before = +($('spot').lastElementChild?.dataset.id || 0), list = await api('spotlight', { before }); if (tab !== 'spot') return; if (list.length < 12) spotEnd = true;
+  for (const p of list) { const a = el('article'), m = visual('/media/' + p.media, p.mime), u = who(p.author); a.dataset.id = p.id; if (m.tagName === 'VIDEO') { m.preload = 'metadata'; m.muted = true; m.onclick = () => { sound = !sound; watchSpot(); toast(sound ? 'Geluid aan' : 'Geluid uit'); }; } else m.loading = 'lazy';
+    const n = el('span', '', String(p.likes)), h = btn('round', p.liked ? '❤️' : '🤍', run(async () => { const r = await api('like', { id: p.id, on: !p.liked }); p.liked = !p.liked; h.textContent = p.liked ? '❤️' : '🤍'; h.setAttribute('aria-pressed', p.liked); h.style.background = '#10231fb3'; n.textContent = r.likes; }), 'Leuk vinden'), side = el('div', 'spside', el('div', '', h, n)); if (canDel(p)) side.append(btn('round', '🗑️', del(p, loadSpot), 'Verwijderen'));
+    a.append(m); if (p.caption) { const c = el('div', 'cap', p.caption); c.style.top = p.y * 100 + '%'; c.style.pointerEvents = 'none'; a.append(c); } a.append(el('div', 'spinfo', av(u.emoji), el('span', '', `${u.name} · ${ago(p.at)}`)), side); $('spot').append(a); spotIO.observe(a); }
+  if (!$('spot').children.length) { const d = el('div', 'empty', el('p', '', 'Spotlight is nog leeg. Zet er als eerste een foto of video op.')); d.append(btn('cta', 'Naar de camera', () => go('camera'))); $('spot').append(d); } } finally { spotBusy = false; } });
+
+// ---------- profiel en uitnodigen ----------
+const EMO = ['👻', '🦊', '🐼', '🦁', '🐯', '🐸', '🐙', '🦄', '🐝', '🦋', '🐢', '🐧', '🌻', '🌙', '⚽', '🎮', '🎧', '👑', '🧕', '👵', '👴', '👩', '👨', '👧', '👦', '👶'];
+const invite = run(async () => { const url = location.origin + '/#' + S.code, text = 'Kom bij onze familie op Spookie!'; if (navigator.share) { try { return await navigator.share({ title: 'Spookie', text, url }); } catch (e) { if (e.name === 'AbortError') return; } } try { await navigator.clipboard.writeText(url); toast('Uitnodigingslink gekopieerd'); } catch { prompt('Kopieer deze link:', url); } });
+all('[data-invite]').forEach(b => { b.onclick = invite; });
+function profile() { const e = el('div', 'emoji'); for (const x of EMO) { const b = btn('', x, run(async () => { await api('profile', { emoji: x }); S.me.emoji = x; $('meBtn').textContent = x; [...e.children].forEach(c => c.setAttribute('aria-pressed', c === b)); }), 'Avatar ' + x); b.setAttribute('aria-pressed', x === S.me.emoji); e.append(b); }
+  const out = run(async () => { await api('logout'); S = null; location.reload(); });
+  sheet(S.me.name, el('h3', '', 'Kies je avatar'), e, el('h3', '', 'Familie'), ...S.members.map(m => { const r = el('div', 'row', av(m.emoji), el('span', '', el('strong', '', m.name + (m.id === S.me.id ? ' (jij)' : '')), m.admin ? el('small', '', 'Beheerder') : null)); if (S.me.admin && m.id !== S.me.id) r.append(btn('small', 'Beheer', () => manage(m))); return r; }),
+    el('div', 'acts', btn('small', 'Mensen toevoegen', invite), btn('small', 'Wachtwoord wijzigen', passwd), btn('small warn', 'Uitloggen', out)), btn('cta', 'Klaar', () => $('sheet').close())); }
+function manage(m) { sheet(m.name, el('p', '', 'Wachtwoord vergeten? Maak een tijdelijk wachtwoord en geef het door.'), el('div', 'acts', btn('small', 'Tijdelijk wachtwoord maken', run(async () => { const { temp } = await api('reset', { user: m.id }); sheet('Tijdelijk wachtwoord', el('p', '', `Voor ${m.name}. Je ziet het maar één keer:`), el('h2', '', temp), btn('cta', 'Klaar', () => $('sheet').close())); })),
+  btn('small warn', 'Verwijderen uit de familie', run(async () => { if (!confirm(`${m.name} verwijderen? Alle foto's en berichten van ${m.name} gaan ook weg.`)) return; await api('kick', { user: m.id }); $('sheet').close(); toast(m.name + ' is verwijderd'); refresh(); }))), btn('cta', 'Terug', profile)); }
+function passwd() { const f = el('form'), a = el('input'), b = el('input'); for (const [i, t, c, id] of [[a, 'Huidig wachtwoord', 'current-password', 'p1'], [b, 'Nieuw wachtwoord', 'new-password', 'p2']]) { i.type = 'password'; i.autocomplete = c; i.id = id; const l = el('label', '', t); l.htmlFor = id; f.append(l, i); } f.append(el('button', 'cta', 'Opslaan')); f.onsubmit = run(async e => { e.preventDefault(); await api('password', { old: a.value, next: b.value }); $('sheet').close(); toast('Wachtwoord gewijzigd'); }); sheet('Wachtwoord wijzigen', f, btn('link', 'Terug', profile)); }
+
+boot();
