@@ -133,6 +133,8 @@ const open = {
 const api = {
   async logout(b, me, req, res) { await q('delete from fam_sessions where id=$1', [sha(cookie(req))]); setCookie(req, res, '', 0); },
   async state(b, me) {
+    // Apps van voor de automatische updates sturen geen versie; zij herladen bij een 401 en halen zo de nieuwe app op.
+    if (typeof b.v !== 'string') throw new Fail(401, 'Er is een nieuwe versie.');
     const [members, last, unread, group, stories] = await Promise.all([
       q('select id,name,emoji,admin,owner from fam_users order by lower(name)'),
       q(`select distinct on (other) * from (select *, case when receiver is null then 0 when sender=$1 then receiver else sender end other
@@ -141,7 +143,7 @@ const api = {
       q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
       posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
     ]);
-    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
   },
   async chat(b, me) {
     const w = int(b.with);
@@ -250,8 +252,9 @@ const files = {
   '/vendor/wasm.js': [MP + 'wasm/vision_wasm_internal.js', 'text/javascript', 1],
   '/vendor/wasm.wasm': [MP + 'wasm/vision_wasm_internal.wasm', 'application/wasm', 1]
 };
+const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
 const loaded = new Map();
-const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
+const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { if (path === '/') raw = Buffer.from(raw.toString().replace('__VERSIE__', VERSION)); const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 async function handle(req, res) {

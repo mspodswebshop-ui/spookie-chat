@@ -5,7 +5,9 @@ const btn = (cls, txt, fn, label) => { const b = el('button', cls, txt); b.type 
 let S = null, tab = 'camera', chat = null, target = null, tt;
 const T = $('toast');
 function toast(t, tap) { const b = T; b.textContent = t; b.onclick = tap ? () => { b.hidden = true; tap(); } : null; b.hidden = false; ($('sheet').open ? $('sheet') : document.body).append(b); clearTimeout(tt); tt = setTimeout(() => { b.hidden = true; }, 3500); }
+const VER = document.querySelector('meta[name=versie]').content;
 async function api(name, data = {}, raw) {
+  if (name === 'state') data = { v: VER };
   let r; try { r = await fetch('/api/' + name, { method: 'POST', headers: { 'content-type': raw ? raw.type : 'application/json' }, body: raw || JSON.stringify(data) }); } catch { throw new Error('Geen verbinding. Probeer het opnieuw.'); }
   const j = await r.json().catch(() => ({ error: 'Er ging iets mis. Probeer het opnieuw.' }));
   if (r.status === 401 && S) { S = null; ws?.close(); location.reload(); }
@@ -29,7 +31,7 @@ $('fauth').onsubmit = run(async e => {
 });
 async function boot() {
   try { S = await api('state'); } catch (e) { if (e.message.startsWith('Log')) return auth(!!invited); $('auth').hidden = false; auth(false); return toast(e.message); }
-  $('auth').hidden = true; $('app').hidden = false; render(); go('camera'); connect(); const to = new URLSearchParams(location.search).get('go'); if (to) { history.replaceState(null, '', '/'); jump(to); } if (pushState() === 'aan') turnOn(true).catch(() => {});
+  $('auth').hidden = true; $('app').hidden = false; render(); go('camera'); connect(); if (mem('bijgewerkt') === '1') { mem('bijgewerkt', null); toast('Spookie is bijgewerkt'); } const to = new URLSearchParams(location.search).get('go'); if (to) { history.replaceState(null, '', '/'); jump(to); } if (pushState() === 'aan') turnOn(true).catch(() => {});
 }
 
 // ---------- live ----------
@@ -38,7 +40,19 @@ function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') +
   ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'note') { if (m.go !== 'chat' + chat && !V) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
   ws.onclose = () => { if (S) { refresh(); setTimeout(connect, wait); wait = Math.min(20000, wait * 2); } }; }
 const seen = () => { if (ws?.readyState === 1) ws.send(document.hidden ? '0' : '1'); };
-function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); } } catch {} }, 150); }
+function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); update(); } } catch {} }, 150); }
+
+// ---------- automatisch bijwerken ----------
+// Herladen haalt de nieuwe versie op. Alleen als er niets verloren kan gaan, en maar één keer per versie.
+const mem = (k, v) => { try { return v === undefined ? sessionStorage.getItem(k) : v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch { return v === undefined ? 'geen' : null; } };
+let touched = 0, ut; for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => { touched = Date.now(); }, true);
+function update() {
+  clearTimeout(ut); if (!S?.version || S.version === VER || mem('versie') === S.version || mem('versie') === 'geen') return;
+  const busy = !$('edit').hidden || recording || sending || V || $('sheet').open || $('text').value.trim() || (!document.hidden && Date.now() - touched < 8000);
+  if (busy) { ut = setTimeout(update, 3000); return; }
+  mem('versie', S.version); mem('bijgewerkt', '1'); location.replace('/?go=' + (chat != null ? 'chat' + chat : tab));
+}
+setInterval(() => { if (S && !document.hidden) refresh(); }, 10 * 60e3);
 
 // ---------- navigatie ----------
 const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camStatus').hidden = !t; });
