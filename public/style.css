@@ -51,3 +51,4 @@ dialog{margin:auto auto 0;width:100%;max-width:560px;max-height:86dvh;border:0;b
 #toast{position:fixed;left:50%;bottom:calc(90px + var(--bot));transform:translateX(-50%);background:var(--tekst);color:var(--bg);padding:10px 18px;border-radius:20px;font-weight:600;width:max-content;max-width:90vw;z-index:2147483647;margin:0;border:0}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 .row.nag{background:var(--vlak);margin:4px 12px 8px;width:calc(100% - 24px);border-radius:18px;padding:10px 12px}.nag small{white-space:normal!important}
+.field>div{display:flex;gap:8px}.field input{flex:1;min-width:0}.field .small{min-height:48px}.bar2{height:8px;border-radius:4px;background:var(--lijn);overflow:hidden;margin-top:8px}.bar2 i{display:block;height:100%;background:var(--acc)}.fine{color:var(--zacht);font-size:14px;margin-top:12px}

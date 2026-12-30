@@ -7,7 +7,10 @@ import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
 import { q, clean, purge } from './db.js';
 
-const PORT = process.env.PORT || 3000, CODE = (process.env.FAMILY_CODE || '').toLowerCase();
+const PORT = process.env.PORT || 3000;
+// Instellingen van de familie; de code uit de omgeving geldt tot de beheerder een nieuwe maakt.
+const conf = { code: (process.env.FAMILY_CODE || '').toLowerCase(), open: '1', group: 'Hele familie', ...Object.fromEntries((await q('select key,value from fam_settings')).map(r => [r.key, r.value])) };
+const setConf = async (k, v) => { await q('insert into fam_settings values($1,$2) on conflict(key) do update set value=$2', [k, v]); conf[k] = v; };
 const MAX_FILE = 12e6, MAX_TOTAL = 350e6;
 const MIMES = ['image/jpeg', 'video/mp4', 'video/webm'];
 const kdf = promisify(scrypt), zip = promisify(gzip);
@@ -88,16 +91,32 @@ const ownOrAdmin = async (me, id) => {
   if (p.author !== me.id && !me.admin) throw new Fail(403, 'Dat mag niet.');
   return p;
 };
+// De eigenaar kan alles; andere beheerders kunnen niet aan de eigenaar of elkaar komen.
+async function target(me, id) {
+  mustAdmin(me); const u = (await q('select * from fam_users where id=$1', [int(id)]))[0];
+  if (!u) throw new Fail(404, 'Deze persoon bestaat niet meer.');
+  if (u.id === me.id) throw new Fail(400, 'Dit kan niet bij jezelf.');
+  if (u.admin && !me.owner) throw new Fail(403, 'Alleen de eigenaar kan een beheerder aanpassen.');
+  return u;
+}
+async function rename(id, v) {
+  const name = str(v, 20); if (name.length < 2) throw new Fail(400, 'Kies een naam van minstens 2 letters.');
+  if ((await q('select 1 from fam_users where lower(name)=lower($1) and id<>$2', [name, id])).length) throw new Fail(409, 'Die naam is al bezet.');
+  try { await q('update fam_users set name=$2 where id=$1', [id, name]); } catch (e) { throw e.code === '23505' ? new Fail(409, 'Die naam is al bezet.') : e; }
+  pushAll({ t: 'state' });
+}
+async function erase(id) { await q('delete from fam_users where id=$1', [id]); kick(id); cache.clear(); cacheSize = 0; pushAll({ t: 'state' }); pushAll({ t: 'posts' }); }
 const mustAdmin = me => { if (!me.admin) throw new Fail(403, 'Alleen de beheerder kan dit.'); };
 
 const open = {
   async register(b, req, res) {
     brake('reg', 40);
-    if (!CODE || !timingSafeEqual(Buffer.from(sha(str(b.code, 60).toLowerCase())), Buffer.from(sha(CODE)))) throw new Fail(403, 'De familiecode klopt niet.');
+    if (conf.open !== '1') throw new Fail(403, 'Er kunnen nu geen nieuwe mensen bij. Vraag het de beheerder.');
+    if (!conf.code || !timingSafeEqual(Buffer.from(sha(str(b.code, 60).toLowerCase())), Buffer.from(sha(conf.code)))) throw new Fail(403, 'De familiecode klopt niet.');
     const name = str(b.name, 20), pass = typeof b.password === 'string' ? b.password.slice(0, 200) : '';
     if (name.length < 2) throw new Fail(400, 'Kies een naam van minstens 2 letters.');
     if (pass.length < 8) throw new Fail(400, 'Kies een wachtwoord van minstens 8 tekens.');
-    const u = (await q(`insert into fam_users(name,pass,emoji,admin,group_read) values($1,$2,$3,not exists(select 1 from fam_users),(select coalesce(max(id),0) from fam_messages))
+    const u = (await q(`insert into fam_users(name,pass,emoji,admin,owner,group_read) values($1,$2,$3,not exists(select 1 from fam_users),not exists(select 1 from fam_users),(select coalesce(max(id),0) from fam_messages))
       on conflict do nothing returning id`, [name, await hashPass(pass), str(b.emoji, 12) || '👻']))[0];
     if (!u) throw new Fail(409, 'Die naam is al bezet.');
     await login(req, res, u.id); pushAll({ t: 'state' });
@@ -115,14 +134,14 @@ const api = {
   async logout(b, me, req, res) { await q('delete from fam_sessions where id=$1', [sha(cookie(req))]); setCookie(req, res, '', 0); },
   async state(b, me) {
     const [members, last, unread, group, stories] = await Promise.all([
-      q('select id,name,emoji,admin from fam_users order by lower(name)'),
+      q('select id,name,emoji,admin,owner from fam_users order by lower(name)'),
       q(`select distinct on (other) * from (select *, case when receiver is null then 0 when sender=$1 then receiver else sender end other
          from fam_messages where receiver is null or sender=$1 or receiver=$1) x order by other, id desc`, [me.id]),
       q(`select sender, count(*) n, bool_or(snap is not null) snap from fam_messages where receiver=$1 and opened_at is null group by sender`, [me.id]),
       q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
       posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
     ]);
-    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin }, code: CODE, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+    return { me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
   },
   async chat(b, me) {
     const w = int(b.with);
@@ -138,7 +157,7 @@ const api = {
     if (to === me.id || (to && !(await q('select 1 from fam_users where id=$1', [to])).length)) throw new Fail(404, 'Deze persoon bestaat niet meer.');
     await q('insert into fam_messages(sender,receiver,body) values($1,$2,$3)', [me.id, to || null, text]);
     if (to) { push([to], { t: 'chat', with: me.id }); push([me.id], { t: 'chat', with: to }); } else pushAll({ t: 'chat', with: 0 });
-    tell(to ? [to] : await everyoneBut(me.id), { title: to ? me.name : 'Hele familie', body: to ? 'Nieuw bericht' : `Nieuw bericht van ${me.name}`, tag: 'chat' + (to ? me.id : 0), go: 'chat' + (to ? me.id : 0) });
+    tell(to ? [to] : await everyoneBut(me.id), { title: to ? me.name : conf.group, body: to ? 'Nieuw bericht' : `Nieuw bericht van ${me.name}`, tag: 'chat' + (to ? me.id : 0), go: 'chat' + (to ? me.id : 0) });
   },
   async snap(b, me) {
     const m = (await q('select id,mime from fam_media where id=$1 and owner=$2', [str(b.media, 64), me.id]))[0];
@@ -187,13 +206,35 @@ const api = {
     await q('delete from fam_sessions where user_id=$1 and id<>$2', [me.id, sha(cookie(req))]);
   },
   async reset(b, me) {
-    mustAdmin(me); const temp = randomBytes(5).toString('hex');
-    if (int(b.user) === me.id || !(await q('update fam_users set pass=$2 where id=$1 returning id', [int(b.user), await hashPass(temp)])).length) throw new Fail(400, 'Dat kan niet.');
-    await q('delete from fam_sessions where user_id=$1', [int(b.user)]); kick(int(b.user)); return { temp };
+    const u = await target(me, b.user), temp = randomBytes(5).toString('hex');
+    await q('update fam_users set pass=$2 where id=$1', [u.id, await hashPass(temp)]);
+    await q('delete from fam_sessions where user_id=$1', [u.id]); kick(u.id); return { temp };
   },
-  async kick(b, me) {
-    mustAdmin(me); const id = int(b.user); if (id === me.id) throw new Fail(400, 'Je kunt jezelf niet verwijderen.');
-    await q('delete from fam_users where id=$1', [id]); kick(id); cache.clear(); cacheSize = 0; pushAll({ t: 'state' }); pushAll({ t: 'posts' });
+  async kick(b, me) { await erase((await target(me, b.user)).id); },
+  rename: (b, me) => rename(me.id, b.name),
+  async edituser(b, me) { await rename((await target(me, b.user)).id, b.name); },
+  async setadmin(b, me) {
+    if (!me.owner) throw new Fail(403, 'Alleen de eigenaar kan beheerders kiezen.');
+    await q('update fam_users set admin=$2 where id=$1', [(await target(me, b.user)).id, b.on === true]); pushAll({ t: 'state' });
+  },
+  async leave(b, me) {
+    if (me.owner) throw new Fail(400, 'De eigenaar kan het eigen account niet verwijderen.');
+    brake('pw' + me.id, 10); if (!await checkPass(String(b.password || '').slice(0, 200), me.pass)) throw new Fail(400, 'Je wachtwoord klopt niet.');
+    await erase(me.id);
+  },
+  async family(b, me) {
+    mustAdmin(me);
+    if (typeof b.open === 'boolean') await setConf('open', b.open ? '1' : '0');
+    if (typeof b.group === 'string') { const g = str(b.group, 30); if (!g) throw new Fail(400, 'Vul een naam in.'); await setConf('group', g); }
+    if (b.newcode === true) { const r = randomBytes(15), a = 'abcdefghjkmnpqrstuvwxyz23456789'; await setConf('code', [...r].map((n, i) => (i && i % 5 === 0 ? '-' : '') + a[n % a.length]).join('')); }
+    pushAll({ t: 'state' });
+  },
+  async storage(b, me) { mustAdmin(me); return { used: +(await q('select coalesce(sum(size),0)::bigint n from fam_media'))[0].n, max: MAX_TOTAL, spots: (await q(`select count(*) n from fam_posts where kind='spotlight'`))[0].n }; },
+  async unsend(b, me) {
+    const m = (await q('select * from fam_messages where id=$1', [int(b.id)]))[0]; if (!m) return;
+    if (m.sender !== me.id && !(me.admin && !m.receiver)) throw new Fail(403, 'Dat mag niet.');
+    await q('delete from fam_messages where id=$1', [m.id]); if (m.media_id && (await purge(m.media_id)).length) drop(m.media_id);
+    if (m.receiver) { push([m.receiver], { t: 'chat', with: m.sender }); push([m.sender], { t: 'chat', with: m.receiver }); } else pushAll({ t: 'chat', with: 0 });
   }
 };
 const kick = id => live.get(id)?.forEach(ws => ws.close());
@@ -282,5 +323,5 @@ server.on('upgrade', async (req, sock, head) => {
 setInterval(() => wss.clients.forEach(ws => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 30000);
 const tidy = () => clean().catch(e => console.error('opschonen', e.message));
 tidy(); setInterval(tidy, 3600e3);
-if (!CODE) console.warn('Geen FAMILY_CODE: niemand kan een account maken.');
+if (!conf.code) console.warn('Geen FAMILY_CODE: niemand kan een account maken.');
 server.listen(PORT, () => console.log('Spookie op poort ' + PORT));
