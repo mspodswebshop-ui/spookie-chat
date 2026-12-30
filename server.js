@@ -64,6 +64,25 @@ async function notify(ids, m) {
 const tell = (ids, m) => { notify(ids, m).catch(e => console.error('melding', e.message)); };
 const everyoneBut = async id => (await q('select id from fam_users where id<>$1', [id])).map(r => r.id);
 
+// ---------- bellen ----------
+const calls = new Map(), RING_MS = 45e3;
+const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+if (process.env.TURN_URL) ICE.push({ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
+const callOf = id => [...calls.values()].find(c => c.from === id || c.to === id);
+const ringMsg = c => ({ t: 'call', kind: 'ring', call: c.id, from: c.from, video: c.video });
+async function endCall(c, why) {
+  if (!calls.delete(c.id)) return; clearInterval(c.again); clearTimeout(c.limit);
+  push([c.from, c.to], { t: 'call', kind: 'end', call: c.id, why });
+  const s = c.answered ? Math.round((Date.now() - c.answered) / 1000) : 0, dur = s < 60 ? `${s} sec` : `${Math.round(s / 60)} min`;
+  const text = c.answered ? `📞 ${c.video ? 'Videogesprek' : 'Gesprek'}, ${dur}` : `📞 ${c.video ? 'Gemist videogesprek' : 'Gemiste oproep'}`, seen = !!c.answered || why === 'decline';
+  await q('insert into fam_messages(sender,receiver,body,opened_at) values($1,$2,$3,case when $4 then now() end)', [c.from, c.to, text, seen]);
+  push([c.to], { t: 'chat', with: c.from }); push([c.from], { t: 'chat', with: c.to });
+  if (!seen) tell([c.to], { title: c.name, body: text, tag: 'call' + c.from, go: 'chat' + c.from });
+}
+const hang = (c, why) => endCall(c, why).catch(e => console.error('bellen', e.message));
+// Wie wegvalt (app dicht, geen bereik) krijgt even de tijd om terug te komen.
+function gone(id) { setTimeout(() => { const c = callOf(id); if (c && !live.has(id) && (c.answered || c.from === id)) hang(c, c.answered ? 'lost' : 'missed'); }, 20e3).unref(); }
+
 // ---------- media ----------
 const cache = new Map(); let cacheSize = 0;
 function drop(id) { const m = cache.get(id); if (m) { cacheSize -= m.data.length; cache.delete(id); } }
@@ -143,7 +162,7 @@ const api = {
       q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
       posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
     ]);
-    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, ice: ICE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
   },
   async chat(b, me) {
     const w = int(b.with);
@@ -192,6 +211,24 @@ const api = {
   async seen(b, me) { await q('insert into fam_seen select id,$2 from fam_posts where id=$1 and author<>$2 on conflict do nothing', [int(b.id), me.id]); },
   async viewers(b, me) { await ownOrAdmin(me, b.id); return (await q('select user_id from fam_seen where post_id=$1', [int(b.id)])).map(r => r.user_id); },
   async remove(b, me) { const p = await ownOrAdmin(me, b.id); await q('delete from fam_posts where id=$1', [p.id]); if ((await purge(p.media_id)).length) drop(p.media_id); pushAll({ t: 'posts' }); },
+  async ring(b, me) {
+    brake('ring' + me.id, 60); const u = (await q('select id,name from fam_users where id=$1 and id<>$2', [int(b.to), me.id]))[0];
+    if (!u) throw new Fail(404, 'Deze persoon bestaat niet meer.');
+    if (callOf(me.id)) { const c = callOf(me.id); if (c.to === me.id && !c.answered) setTimeout(() => calls.has(c.id) && push([me.id], ringMsg(c)), 700); throw new Fail(409, c.to === me.id ? `${u.name} belt jou net.` : 'Je bent al in gesprek.'); }
+    if (callOf(u.id)) throw new Fail(409, `${u.name} is in gesprek.`);
+    const c = { id: randomBytes(12).toString('hex'), from: me.id, to: u.id, video: b.video === true, name: me.name }; calls.set(c.id, c);
+    push([u.id], ringMsg(c));
+    const alert = () => { if (![...(live.get(u.id) || [])].some(ws => ws.visible)) tell([u.id], { title: me.name, body: c.video ? '🎥 wil met je videobellen' : '📞 belt je', tag: 'call' + me.id, go: 'call' }); };
+    alert(); c.again = setInterval(alert, 12e3); c.limit = setTimeout(() => hang(c, 'missed'), RING_MS); return { call: c.id };
+  },
+  async signal(b, me) {
+    const c = calls.get(str(b.call, 40)); if (!c || (c.from !== me.id && c.to !== me.id)) throw new Fail(404, 'Dit gesprek is al afgelopen.');
+    const other = c.from === me.id ? c.to : c.from;
+    if (b.kind === 'end') return void await endCall(c, c.answered ? 'hangup' : c.to === me.id ? 'decline' : 'missed');
+    if (b.kind === 'accept') { if (c.to !== me.id || c.answered) throw new Fail(409, 'Dit gesprek is al opgenomen.'); c.answered = Date.now(); clearInterval(c.again); clearTimeout(c.limit); push([me.id], { t: 'call', kind: 'taken', call: c.id }); }
+    else if (!c.answered || !['offer', 'answer', 'ice', 'cam'].includes(b.kind)) throw new Fail(400, 'Ongeldig verzoek.');
+    push([other], { t: 'call', kind: b.kind, call: c.id, data: b.data });
+  },
   async subscribe(b, me, req) {
     let host = ''; try { const u = new URL(b.endpoint); if (u.protocol === 'https:' && !u.port) host = u.hostname; } catch {}
     const k = { p256dh: str(b.keys?.p256dh, 200), auth: str(b.keys?.auth, 100) };
@@ -245,14 +282,14 @@ const kick = id => live.get(id)?.forEach(ws => ws.close());
 const MP = 'node_modules/@mediapipe/tasks-vision/';
 const files = {
   '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
-  '/app.js': ['public/app.js', 'text/javascript'], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
+  '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
   '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
   '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
   '/vendor/vision.mjs': [MP + 'vision_bundle.mjs', 'text/javascript', 1],
   '/vendor/wasm.js': [MP + 'wasm/vision_wasm_internal.js', 'text/javascript', 1],
   '/vendor/wasm.wasm': [MP + 'wasm/vision_wasm_internal.wasm', 'application/wasm', 1]
 };
-const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
+const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'call.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
 const loaded = new Map();
 const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { if (path === '/') raw = Buffer.from(raw.toString().replace('__VERSIE__', VERSION)); const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -296,7 +333,7 @@ async function handle(req, res) {
       await q('insert into fam_media(id,owner,mime,data,size) values($1,$2,$3,$4,$5)', [id, me.id, mime, data, data.length]);
       return json(res, { id });
     }
-    let b; try { b = JSON.parse((await body(req, 20000)).toString() || '{}'); } catch (e) { throw e instanceof Fail ? e : new Fail(400, 'Ongeldig verzoek.'); }
+    let b; try { b = JSON.parse((await body(req, 60000)).toString() || '{}'); } catch (e) { throw e instanceof Fail ? e : new Fail(400, 'Ongeldig verzoek.'); }
     if (!b || typeof b !== 'object') throw new Fail(400, 'Ongeldig verzoek.');
     if (Object.hasOwn(open, name)) return json(res, await open[name](b, req, res) || {});
     if (Object.hasOwn(api, name)) { const me = await userOf(req); if (!me) throw new Fail(401, 'Log opnieuw in.'); return json(res, await api[name](b, me, req, res) ?? {}); }
@@ -319,7 +356,8 @@ server.on('upgrade', async (req, sock, head) => {
     wss.handleUpgrade(req, sock, head, ws => {
       ws.alive = true; ws.visible = false; ws.on('message', d => { ws.visible = String(d) === '1'; }); ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
       if (!live.has(me.id)) live.set(me.id, new Set()); live.get(me.id).add(ws);
-      ws.on('close', () => { const s = live.get(me.id); s?.delete(ws); if (!s?.size) live.delete(me.id); });
+      for (const c of calls.values()) if (c.to === me.id && !c.answered) ws.send(JSON.stringify(ringMsg(c)));
+      ws.on('close', () => { const s = live.get(me.id); s?.delete(ws); if (!s?.size) { live.delete(me.id); gone(me.id); } });
     });
   } catch { sock.destroy(); }
 });

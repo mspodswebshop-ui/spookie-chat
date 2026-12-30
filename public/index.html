@@ -37,10 +37,13 @@
   <div id="colors" hidden></div>
   <div class="editbot"><button class="cta" id="eNext">Versturen naar…</button></div>
 </section>
-<section id="chat" class="over page" hidden><header class="bar"><button class="back" data-close="chat" aria-label="Terug">←</button><h2 id="chatName"></h2><button class="round" id="chatCam" aria-label="Snap sturen">📸</button></header>
+<section id="chat" class="over page" hidden><header class="bar"><button class="back" data-close="chat" aria-label="Terug">←</button><h2 id="chatName"></h2><button class="round" id="chatCall" aria-label="Bellen">📞</button><button class="round" id="chatVideo" aria-label="Videobellen">🎥</button><button class="round" id="chatCam" aria-label="Snap sturen">📸</button></header>
   <div id="msgs" role="log" tabindex="0" aria-label="Berichten"></div>
   <form id="say"><textarea id="text" rows="1" maxlength="1000" placeholder="Bericht" aria-label="Bericht"></textarea><button class="cta">Stuur</button></form></section>
 <section id="view" class="over" hidden aria-label="Bekijken"><div id="bars"></div><div id="vstage"></div><header id="vhead"></header><button class="tap prev" aria-label="Vorige"></button><button class="tap next" aria-label="Volgende"></button><button class="round" id="vClose" aria-label="Sluiten">✕</button><footer id="vfoot"></footer></section>
+<section id="call" class="over" hidden aria-label="Gesprek"><video id="remoteV" class="fill" autoplay playsinline></video><video id="localV" class="mir" autoplay playsinline muted hidden></video>
+  <div id="callWho"><span class="av" id="callAv"></span><h2 id="callName"></h2><p id="callStatus" role="status"></p></div>
+  <div id="callBtns"><button id="cMic" aria-label="Microfoon uit" aria-pressed="false">🎙️</button><button id="cCam" aria-label="Camera uit" aria-pressed="false">🎥</button><button id="cFlip" aria-label="Camera draaien">🔄</button><button id="cEnd" class="red" aria-label="Ophangen"><span>📞</span></button><button id="cAccept" class="green" aria-label="Opnemen">📞</button></div></section>
 <dialog id="sheet"></dialog>
 <div id="toast" role="alert" hidden></div>
 <script type="module" src="/app.js"></script>

@@ -1,4 +1,5 @@
 import { Camera, FILTERS } from '/camera.js';
+import { setupCalls } from '/call.js';
 const $ = i => document.getElementById(i), all = s => [...document.querySelectorAll(s)];
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null && k !== false)); return e; };
 const btn = (cls, txt, fn, label) => { const b = el('button', cls, txt); b.type = 'button'; b.onclick = fn; if (label) b.setAttribute('aria-label', label); return b; };
@@ -37,7 +38,7 @@ async function boot() {
 // ---------- live ----------
 let ws, wait = 1000, rt;
 function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; seen(); refresh(); };
-  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'note') { if (m.go !== 'chat' + chat && !V) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'call') return onCall(m); if (m.t === 'note') { if (m.go !== 'chat' + chat && !V) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
   ws.onclose = () => { if (S) { refresh(); setTimeout(connect, wait); wait = Math.min(20000, wait * 2); } }; }
 const seen = () => { if (ws?.readyState === 1) ws.send(document.hidden ? '0' : '1'); };
 function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); update(); } } catch {} }, 150); }
@@ -48,7 +49,7 @@ const mem = (k, v) => { try { return v === undefined ? sessionStorage.getItem(k)
 let touched = 0, ut; for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => { touched = Date.now(); }, true);
 function update() {
   clearTimeout(ut); if (!S?.version || S.version === VER || mem('versie') === S.version || mem('versie') === 'geen') return;
-  const busy = !$('edit').hidden || recording || sending || V || $('sheet').open || $('text').value.trim() || (!document.hidden && Date.now() - touched < 8000);
+  const busy = phone.active || !$('edit').hidden || recording || sending || V || $('sheet').open || $('text').value.trim() || (!document.hidden && Date.now() - touched < 8000);
   if (busy) { ut = setTimeout(update, 3000); return; }
   mem('versie', S.version); mem('bijgewerkt', '1'); location.replace('/?go=' + (chat != null ? 'chat' + chat : tab));
 }
@@ -56,7 +57,9 @@ setInterval(() => { if (S && !document.hidden) refresh(); }, 10 * 60e3);
 
 // ---------- navigatie ----------
 const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camStatus').hidden = !t; });
-const camOn = () => !!S && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
+const camOn = () => !!S && !phone.active && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
+const phone = setupCalls({ api, who, toast, ice: () => S.ice, changed: () => { syncCam(); all('#spot video').forEach(v => v.pause()); if (!phone.active) refresh(); } });
+function onCall(m) { if (m.kind === 'ring' && !phone.active) { if (recording) endRec(true); if ($('sheet').open) $('sheet').close(); if (V) endView(); } phone.receive(m); }
 let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(true); cam.stop(); } was = on; }
 document.addEventListener('visibilitychange', () => { seen(); syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
 function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
@@ -131,7 +134,7 @@ function sheet(title, ...k) { const d = $('sheet'); const h = el('h2', '', title
 $('sheet').onclick = e => { if (e.target === $('sheet') && e.clientY < $('sheet').getBoundingClientRect().top) $('sheet').close(); }; $('sheet').onclose = () => document.body.append(T);
 
 // ---------- chat ----------
-const openChat = run(async id => { chat = id; $('chatName').textContent = id ? who(id).name : S.group_name; $('chatCam').hidden = !id; $('msgs').replaceChildren(); $('chat').hidden = false; syncCam(); await loadChat(); });
+const openChat = run(async id => { chat = id; $('chatName').textContent = id ? who(id).name : S.group_name; for (const b of ['chatCam', 'chatCall', 'chatVideo']) $(b).hidden = !id; $('msgs').replaceChildren(); $('chat').hidden = false; syncCam(); await loadChat(); });
 async function loadChat() { const id = chat, list = await api('chat', { with: id }); if (chat !== id) return; const M = $('msgs'), low = !M.children.length || M.scrollHeight - M.scrollTop - M.clientHeight < 140; let prev;
   M.replaceChildren(...list.map(m => { const mine = m.from === S.me.id, t = el('time', '', new Date(m.at).toLocaleString('nl', { ...(Date.now() - new Date(m.at) > 72e6 && { day: 'numeric', month: 'short' }), hour: '2-digit', minute: '2-digit' })); let b;
     if (m.snap) { const what = m.snap.startsWith('video') ? 'video' : 'foto'; if (!mine && m.media) { b = btn('b snap open', '', () => openSnap(m)); b.append(`Tik om de ${what} te bekijken`, t); } else b = el('div', 'b snap' + (mine ? ' ik' : ''), mine ? m.opened ? '👀 Geopend' : `📤 ${what === 'video' ? 'Video' : 'Foto'} verstuurd` : 'Snap bekeken', t); }
@@ -140,6 +143,7 @@ async function loadChat() { const id = chat, list = await api('chat', { with: id
   if (!list.length) M.append(el('p', 'empty', id ? 'Nog geen berichten. Stuur een snap of zeg hallo.' : 'Hier praat je met de hele familie.')); if (low) M.scrollTop = 1e9; refresh(); }
 $('say').onsubmit = run(async e => { e.preventDefault(); const t = $('text'), v = t.value.trim(), id = chat; if (!v) return; t.value = ''; grow(); try { await api('message', { to: id, body: v }); await loadChat(); $('msgs').scrollTop = 1e9; } catch (x) { if (!t.value) t.value = v; throw x; } });
 const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.height = t.scrollHeight + 4 + 'px'; }; $('text').oninput = grow; $('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) { e.preventDefault(); $('say').requestSubmit(); } };
+$('chatCall').onclick = () => phone.start(chat, false); $('chatVideo').onclick = () => phone.start(chat, true);
 $('chatCam').onclick = () => { const t = chat; chat = null; $('chat').hidden = true; go('camera'); target = t; toast('Maak een snap voor ' + who(t).name); };
 
 // ---------- bekijken ----------
@@ -185,7 +189,7 @@ const askPush = run(async () => { const st = pushState(), close = () => btn('cta
   if (st === 'geblokkeerd') return sheet('Meldingen zijn geblokkeerd', el('p', '', 'Zet meldingen voor Spookie weer aan in de instellingen van je telefoon of browser, en open de app daarna opnieuw.'), close());
   if (st === 'aan') { await api('unsubscribe'); store('push', '0'); toast('Meldingen uit'); } else { try { await turnOn(); } catch (e) { render(); throw e.name === 'AbortError' ? new Error('Aanzetten is niet gelukt. Probeer het opnieuw.') : e; } toast('Meldingen aan'); }
   render(); if ($('sheet').open) profile(); });
-function jump(g) { if (!S || !$('edit').hidden) return; if ($('sheet').open) $('sheet').close(); if (V) endView(); chat = null; $('chat').hidden = true; const m = /^chat(\d+)$/.exec(g); if (m) { go('chats'); if (+m[1] !== S.me.id) openChat(+m[1]); } else if (['chats', 'stories', 'spot'].includes(g)) go(g); }
+function jump(g) { if (!S || phone.active || !$('edit').hidden) return; if ($('sheet').open) $('sheet').close(); if (V) endView(); chat = null; $('chat').hidden = true; const m = /^chat(\d+)$/.exec(g); if (m) { go('chats'); if (+m[1] !== S.me.id) openChat(+m[1]); } else if (['chats', 'stories', 'spot'].includes(g)) go(g); }
 navigator.serviceWorker?.addEventListener('message', e => jump(e.data?.go));
 
 // ---------- profiel en uitnodigen ----------
