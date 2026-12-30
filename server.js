@@ -6,13 +6,14 @@ import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
 import { q, clean, purge } from './db.js';
+import { setupGames } from './gameserver.js';
 
 const PORT = process.env.PORT || 3000;
 // Instellingen van de familie; de code uit de omgeving geldt tot de beheerder een nieuwe maakt.
 const conf = { code: (process.env.FAMILY_CODE || '').toLowerCase(), open: '1', group: 'Hele familie', ...Object.fromEntries((await q('select key,value from fam_settings')).map(r => [r.key, r.value])) };
 const setConf = async (k, v) => { await q('insert into fam_settings values($1,$2) on conflict(key) do update set value=$2', [k, v]); conf[k] = v; };
 const MAX_FILE = 12e6, MAX_TOTAL = 350e6;
-const MIMES = ['image/jpeg', 'video/mp4', 'video/webm'];
+const MIMES = ['image/jpeg', 'video/mp4', 'video/webm', 'audio/mp4', 'audio/webm'];
 const kdf = promisify(scrypt), zip = promisify(gzip);
 const sha = s => createHash('sha256').update(s).digest('hex');
 const str = (v, max) => typeof v === 'string' ? v.trim().slice(0, max) : '';
@@ -68,20 +69,41 @@ const everyoneBut = async id => (await q('select id from fam_users where id<>$1'
 const calls = new Map(), RING_MS = 45e3;
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 if (process.env.TURN_URL) ICE.push({ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
-const callOf = id => [...calls.values()].find(c => c.from === id || c.to === id);
-const ringMsg = c => ({ t: 'call', kind: 'ring', call: c.id, from: c.from, video: c.video });
+const callOf = id => [...calls.values()].find(c => c.joined.has(id));
+// Bezet: al in gesprek, of de telefoon gaat al over.
+const busy = id => [...calls.values()].some(c => c.joined.has(id) || c.ringing.has(id));
+const others = (c, id) => [...c.joined].filter(i => i !== id);
+const ringMsg = c => ({ t: 'call', kind: 'ring', call: c.id, from: c.from, chat: c.chat, video: c.video });
+const visible = id => [...(live.get(id) || [])].some(ws => ws.visible);
+const callsFor = id => [...calls.values()].filter(c => c.group && c.may.has(id)).map(c => ({ call: c.id, chat: c.chat, video: c.video, joined: [...c.joined] }));
+const shareCalls = c => { if (c.group) for (const id of c.may) push([id], { t: 'calls', calls: callsFor(id) }); };
 async function endCall(c, why) {
   if (!calls.delete(c.id)) return; clearInterval(c.again); clearTimeout(c.limit);
-  push([c.from, c.to], { t: 'call', kind: 'end', call: c.id, why });
-  const s = c.answered ? Math.round((Date.now() - c.answered) / 1000) : 0, dur = s < 60 ? `${s} sec` : `${Math.round(s / 60)} min`;
-  const text = c.answered ? `📞 ${c.video ? 'Videogesprek' : 'Gesprek'}, ${dur}` : `📞 ${c.video ? 'Gemist videogesprek' : 'Gemiste oproep'}`, seen = !!c.answered || why === 'decline';
-  await q('insert into fam_messages(sender,receiver,body,opened_at) values($1,$2,$3,case when $4 then now() end)', [c.from, c.to, text, seen]);
-  push([c.to], { t: 'chat', with: c.from }); push([c.from], { t: 'chat', with: c.to });
-  if (!seen) tell([c.to], { title: c.name, body: text, tag: 'call' + c.from, go: 'chat' + c.from });
+  push([...c.joined, ...c.ringing], { t: 'call', kind: 'end', call: c.id, why }); shareCalls(c);
+  const s = c.answered ? Math.round((Date.now() - c.answered) / 1000) : 0, dur = s < 60 ? `${s} sec` : `${Math.round(s / 60)} min`, what = c.group ? 'groepsgesprek' : c.video ? 'videogesprek' : 'gesprek';
+  const text = '📞 ' + (c.answered ? `${what[0].toUpperCase() + what.slice(1)}, ${dur}` : what === 'gesprek' ? 'Gemiste oproep' : 'Gemist ' + what), seen = !!c.answered || why === 'decline', to = [...c.may].filter(i => i !== c.from);
+  await q('insert into fam_messages(sender,receiver,group_id,body,opened_at) values($1,$2,$3,$4,case when $5 then now() end)', [c.from, c.chat > 0 ? to[0] : null, c.chat < 0 ? -c.chat : null, text, seen]);
+  if (c.group) push([...c.may], { t: 'chat', with: c.chat }); else { push(to, { t: 'chat', with: c.from }); push([c.from], { t: 'chat', with: to[0] }); }
+  if (!seen) tell(to, { title: c.name, body: text, tag: 'call' + c.id, go: 'chat' + (c.group ? c.chat : c.from) });
 }
 const hang = (c, why) => endCall(c, why).catch(e => console.error('bellen', e.message));
+async function quit(c, id, why) {
+  if (c.ringing.delete(id)) { push([id], { t: 'call', kind: 'end', call: c.id }); if (!c.ringing.size && c.joined.size < 2) await endCall(c, 'decline'); return; }
+  if (!c.joined.has(id)) return;
+  if (c.joined.size <= 2) return endCall(c, c.answered ? why : 'missed');
+  c.joined.delete(id); push([id], { t: 'call', kind: 'end', call: c.id }); push([...c.joined], { t: 'call', kind: 'left', call: c.id, user: id }); shareCalls(c);
+}
 // Wie wegvalt (app dicht, geen bereik) krijgt even de tijd om terug te komen.
-function gone(id) { setTimeout(() => { const c = callOf(id); if (c && !live.has(id) && (c.answered || c.from === id)) hang(c, c.answered ? 'lost' : 'missed'); }, 20e3).unref(); }
+function gone(id) { setTimeout(() => { const c = callOf(id); if (c && !live.has(id)) quit(c, id, 'lost').catch(e => console.error('bellen', e.message)); }, 20e3).unref(); }
+
+// ---------- gesprekken: 0 = hele familie, positief = persoon, negatief = eigen groep ----------
+async function chatOf(me, w) {
+  if (!w) return { key: 0, ids: await everyoneBut(me.id), name: conf.group, group: true };
+  if (w > 0) { const u = w !== me.id && (await q('select id,name from fam_users where id=$1', [w]))[0]; if (!u) throw new Fail(404, 'Deze persoon bestaat niet meer.'); return { key: w, ids: [w], name: u.name, to: w }; }
+  const g = (await q('select g.* from fam_groups g join fam_group_members m on m.group_id=g.id and m.user_id=$2 where g.id=$1', [-w, me.id]))[0]; if (!g) throw new Fail(404, 'Deze groep bestaat niet meer.');
+  return { key: w, ids: (await q('select user_id id from fam_group_members where group_id=$1 and user_id<>$2', [g.id, me.id])).map(r => r.id), name: g.name, gid: g.id, owner: g.owner, group: true };
+}
+function chatPush(me, c) { if (c.group) push([me.id, ...c.ids], { t: 'chat', with: c.key }); else { push([c.to], { t: 'chat', with: me.id }); push([me.id], { t: 'chat', with: c.to }); } }
 
 // ---------- media ----------
 const cache = new Map(); let cacheSize = 0;
@@ -103,7 +125,7 @@ function body(req, max) {
 const posts = (me, where, args = []) => q(`select p.id,p.author,p.media_id media,p.mime,p.caption,p.caption_y y,p.created_at at,
   exists(select 1 from fam_seen where post_id=p.id and user_id=$1) seen, exists(select 1 from fam_likes where post_id=p.id and user_id=$1) liked,
   (select count(*) from fam_likes where post_id=p.id) likes from fam_posts p where ${where}`, [me, ...args]);
-const shape = m => ({ id: m.id, from: m.sender, to: m.receiver || 0, body: m.body, snap: m.snap, media: m.opened_at ? null : m.media_id, opened: !!m.opened_at, caption: m.opened_at ? '' : m.caption, y: m.caption_y, at: m.created_at });
+const shape = m => ({ id: m.id, from: m.sender, to: m.group_id ? -m.group_id : m.receiver || 0, body: m.body, audio: m.audio, dur: m.dur, sticker: m.sticker, snap: m.snap, media: m.opened_at && m.snap ? null : m.media_id, opened: !!m.opened_at, caption: m.opened_at ? '' : m.caption, y: m.caption_y, at: m.created_at });
 const ownOrAdmin = async (me, id) => {
   const p = (await q('select * from fam_posts where id=$1', [int(id)]))[0];
   if (!p) throw new Fail(404, 'Dit is al verwijderd.');
@@ -124,7 +146,7 @@ async function rename(id, v) {
   try { await q('update fam_users set name=$2 where id=$1', [id, name]); } catch (e) { throw e.code === '23505' ? new Fail(409, 'Die naam is al bezet.') : e; }
   pushAll({ t: 'state' });
 }
-async function erase(id) { await q('delete from fam_users where id=$1', [id]); kick(id); cache.clear(); cacheSize = 0; pushAll({ t: 'state' }); pushAll({ t: 'posts' }); }
+async function erase(id) { games.removed(id); const c = callOf(id); if (c) await quit(c, id, 'lost'); await q('update fam_groups g set owner=(select user_id from fam_group_members where group_id=g.id and user_id<>$1 order by joined_at limit 1) where owner=$1', [id]); await q('delete from fam_users where id=$1', [id]); kick(id); cache.clear(); cacheSize = 0; pushAll({ t: 'state' }); pushAll({ t: 'posts' }); }
 const mustAdmin = me => { if (!me.admin) throw new Fail(403, 'Alleen de beheerder kan dit.'); };
 
 const open = {
@@ -154,34 +176,36 @@ const api = {
   async state(b, me) {
     // Apps van voor de automatische updates sturen geen versie; zij herladen bij een 401 en halen zo de nieuwe app op.
     if (typeof b.v !== 'string') throw new Fail(401, 'Er is een nieuwe versie.');
-    const [members, last, unread, group, stories] = await Promise.all([
+    const [members, last, unread, group, stories, groups, stickers] = await Promise.all([
       q('select id,name,emoji,admin,owner from fam_users order by lower(name)'),
-      q(`select distinct on (other) * from (select *, case when receiver is null then 0 when sender=$1 then receiver else sender end other
-         from fam_messages where receiver is null or sender=$1 or receiver=$1) x order by other, id desc`, [me.id]),
+      q(`select distinct on (other) * from (select *, case when group_id is not null then -group_id when receiver is null then 0 when sender=$1 then receiver else sender end other
+         from fam_messages where (receiver is null and group_id is null) or sender=$1 and receiver is not null or receiver=$1 or group_id in (select group_id from fam_group_members where user_id=$1)) x order by other, id desc`, [me.id]),
       q(`select sender, count(*) n, bool_or(snap is not null) snap from fam_messages where receiver=$1 and opened_at is null group by sender`, [me.id]),
-      q('select count(*) n from fam_messages where receiver is null and sender<>$1 and id>$2', [me.id, me.group_read]),
-      posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`)
+      q('select count(*) n from fam_messages where receiver is null and group_id is null and sender<>$1 and id>$2', [me.id, me.group_read]),
+      posts(me.id, `p.kind='story' and p.created_at > now() - interval '24 hours' order by p.id`),
+      q(`select g.id,g.name,g.emoji,g.owner,(select array_agg(user_id) from fam_group_members where group_id=g.id) members,(select count(*) from fam_messages where group_id=g.id and sender<>$1 and id>m.read) n from fam_groups g join fam_group_members m on m.group_id=g.id and m.user_id=$1 order by g.id`, [me.id]),
+      q('select media_id media,user_id u from fam_stickers order by id desc')
     ]);
-    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, ice: ICE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories };
+    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, ice: ICE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories, groups, stickers, calls: callsFor(me.id) };
   },
   async chat(b, me) {
-    const w = int(b.with);
-    const rows = await q(w ? `select * from fam_messages where least(sender,receiver)=least($1::int,$2::int) and greatest(sender,receiver)=greatest($1::int,$2::int) order by id desc limit 150`
-      : `select * from fam_messages where receiver is null and $1::int is not null and $2::int=0 order by id desc limit 150`, [me.id, w]);
-    if (w) { if ((await q('update fam_messages set opened_at=now() where sender=$1 and receiver=$2 and snap is null and opened_at is null returning id', [w, me.id])).length) push([w], { t: 'chat', with: me.id }); }
-    else if (rows[0]) await q('update fam_users set group_read=greatest(group_read,$2) where id=$1', [me.id, rows[0].id]);
+    const c = await chatOf(me, int(b.with)), w = c.key;
+    const rows = await q(w > 0 ? `select * from fam_messages where least(sender,receiver)=least($1::int,$2::int) and greatest(sender,receiver)=greatest($1::int,$2::int) order by id desc limit 150`
+      : w < 0 ? `select * from fam_messages where $1::int is not null and group_id=-($2::int) order by id desc limit 150` : `select * from fam_messages where receiver is null and group_id is null and $1::int is not null and $2::int=0 order by id desc limit 150`, [me.id, w]);
+    if (w > 0) { if ((await q('update fam_messages set opened_at=now() where sender=$1 and receiver=$2 and snap is null and opened_at is null returning id', [w, me.id])).length) push([w], { t: 'chat', with: me.id }); }
+    else if (rows[0]) await q(w ? 'update fam_group_members set read=greatest(read,$2) where user_id=$1 and group_id=$3' : 'update fam_users set group_read=greatest(group_read,$2) where id=$1 and $3::int=0', [me.id, rows[0].id, c.gid || 0]);
     return rows.reverse().map(shape);
   },
   async message(b, me) {
-    const text = str(b.body, 1000), to = int(b.to); brake('msg' + me.id, 600);
-    if (!text) throw new Fail(400, 'Leeg bericht.');
-    if (to === me.id || (to && !(await q('select 1 from fam_users where id=$1', [to])).length)) throw new Fail(404, 'Deze persoon bestaat niet meer.');
-    await q('insert into fam_messages(sender,receiver,body) values($1,$2,$3)', [me.id, to || null, text]);
-    if (to) { push([to], { t: 'chat', with: me.id }); push([me.id], { t: 'chat', with: to }); } else pushAll({ t: 'chat', with: 0 });
-    tell(to ? [to] : await everyoneBut(me.id), { title: to ? me.name : conf.group, body: to ? 'Nieuw bericht' : `Nieuw bericht van ${me.name}`, tag: 'chat' + (to ? me.id : 0), go: 'chat' + (to ? me.id : 0) });
+    brake('msg' + me.id, 600); const c = await chatOf(me, int(b.to)); let text = str(b.body, 1000), audio = null, media = null, dur = null, sticker = null, what = 'Nieuw bericht';
+    if (b.audio) { const m = (await q(`select id,mime from fam_media where id=$1 and owner=$2 and mime like 'audio/%'`, [str(b.audio, 64), me.id]))[0]; if (!m) throw new Fail(400, 'Het spraakbericht is niet gelukt.'); audio = m.mime; media = m.id; dur = Math.min(600, Math.max(0, Number(b.dur) || 0)); text = ''; what = '🎤 Spraakbericht'; }
+    else if (b.sticker) { sticker = str(b.sticker, 80); if (!/^s:\d{1,2}$/.test(sticker) && !(/^m:[a-f0-9]{32}$/.test(sticker) && (await q('select 1 from fam_stickers where media_id=$1', [sticker.slice(2)])).length)) throw new Fail(400, 'Deze sticker bestaat niet meer.'); text = ''; what = 'Sticker 😜'; }
+    else if (!text) throw new Fail(400, 'Leeg bericht.');
+    await q('insert into fam_messages(sender,receiver,group_id,body,audio,media_id,dur,sticker) values($1,$2,$3,$4,$5,$6,$7,$8)', [me.id, c.to || null, c.gid || null, text, audio, media, dur, sticker]);
+    chatPush(me, c); const go = 'chat' + (c.group ? c.key : me.id); tell(c.ids, { title: c.group ? c.name : me.name, body: c.group ? `${me.name}: ${what}` : what, tag: go, go });
   },
   async snap(b, me) {
-    const m = (await q('select id,mime from fam_media where id=$1 and owner=$2', [str(b.media, 64), me.id]))[0];
+    const m = (await q(`select id,mime from fam_media where id=$1 and owner=$2 and mime not like 'audio/%'`, [str(b.media, 64), me.id]))[0];
     if (!m) throw new Fail(404, 'Upload niet gevonden. Probeer het opnieuw.');
     const cap = str(b.caption, 120), y = Math.min(.9, Math.max(.1, Number(b.y) || .5));
     const to = (await q('select id from fam_users where id=any($1::int[]) and id<>$2', [(Array.isArray(b.to) ? b.to : []).map(int).slice(0, 200), me.id])).map(r => r.id);
@@ -212,23 +236,53 @@ const api = {
   async viewers(b, me) { await ownOrAdmin(me, b.id); return (await q('select user_id from fam_seen where post_id=$1', [int(b.id)])).map(r => r.user_id); },
   async remove(b, me) { const p = await ownOrAdmin(me, b.id); await q('delete from fam_posts where id=$1', [p.id]); if ((await purge(p.media_id)).length) drop(p.media_id); pushAll({ t: 'posts' }); },
   async ring(b, me) {
-    brake('ring' + me.id, 60); const u = (await q('select id,name from fam_users where id=$1 and id<>$2', [int(b.to), me.id]))[0];
-    if (!u) throw new Fail(404, 'Deze persoon bestaat niet meer.');
-    if (callOf(me.id)) { const c = callOf(me.id); if (c.to === me.id && !c.answered) setTimeout(() => calls.has(c.id) && push([me.id], ringMsg(c)), 700); throw new Fail(409, c.to === me.id ? `${u.name} belt jou net.` : 'Je bent al in gesprek.'); }
-    if (callOf(u.id)) throw new Fail(409, `${u.name} is in gesprek.`);
-    const c = { id: randomBytes(12).toString('hex'), from: me.id, to: u.id, video: b.video === true, name: me.name }; calls.set(c.id, c);
-    push([u.id], ringMsg(c));
-    const alert = () => { if (![...(live.get(u.id) || [])].some(ws => ws.visible)) tell([u.id], { title: me.name, body: c.video ? '🎥 wil met je videobellen' : '📞 belt je', tag: 'call' + me.id, go: 'call' }); };
-    alert(); c.again = setInterval(alert, 12e3); c.limit = setTimeout(() => hang(c, 'missed'), RING_MS); return { call: c.id };
+    brake('ring' + me.id, 60); const w = int(b.to), t = await chatOf(me, w);
+    if (callOf(me.id)) throw new Fail(409, 'Je bent al in gesprek.');
+    const back = [...calls.values()].find(c => t.group ? c.group && c.chat === w : !c.group && c.from === w && c.ringing.has(me.id)); if (back) return { call: back.id, join: true };
+    if (!t.ids.length) throw new Fail(400, 'Er is nog niemand om te bellen.');
+    if (!t.group && busy(w)) throw new Fail(409, `${t.name} is in gesprek.`);
+    const c = { id: randomBytes(12).toString('hex'), chat: w, group: !!t.group, from: me.id, video: b.video === true, name: t.group ? t.name : me.name, may: new Set([me.id, ...t.ids]), joined: new Set([me.id]), ringing: new Set(t.ids.filter(i => !busy(i))) }; calls.set(c.id, c);
+    push([...c.ringing], ringMsg(c)); shareCalls(c); const text = `${t.group ? me.name + ' belt de groep' : c.video ? 'wil met je videobellen' : 'belt je'}`;
+    const alert = () => { const away = [...c.ringing].filter(i => !visible(i)); if (away.length) tell(away, { title: c.name, body: (c.video ? '🎥 ' : '📞 ') + text, tag: 'call' + c.id, go: 'call' }); };
+    alert(); c.again = setInterval(alert, 12e3);
+    c.limit = setTimeout(() => { clearInterval(c.again); if (c.joined.size < 2) return hang(c, 'missed'); push([...c.ringing], { t: 'call', kind: 'end', call: c.id }); c.ringing.clear(); }, RING_MS); return { call: c.id };
   },
   async signal(b, me) {
-    const c = calls.get(str(b.call, 40)); if (!c || (c.from !== me.id && c.to !== me.id)) throw new Fail(404, 'Dit gesprek is al afgelopen.');
-    const other = c.from === me.id ? c.to : c.from;
-    if (b.kind === 'end') return void await endCall(c, c.answered ? 'hangup' : c.to === me.id ? 'decline' : 'missed');
-    if (b.kind === 'accept') { if (c.to !== me.id || c.answered) throw new Fail(409, 'Dit gesprek is al opgenomen.'); c.answered = Date.now(); clearInterval(c.again); clearTimeout(c.limit); push([me.id], { t: 'call', kind: 'taken', call: c.id }); }
-    else if (!c.answered || !['offer', 'answer', 'ice', 'cam'].includes(b.kind)) throw new Fail(400, 'Ongeldig verzoek.');
-    push([other], { t: 'call', kind: b.kind, call: c.id, data: b.data });
+    const c = calls.get(str(b.call, 40)); if (!c || !c.may.has(me.id)) throw new Fail(404, 'Dit gesprek is al afgelopen.');
+    if (b.kind === 'end') return void await quit(c, me.id, 'hangup');
+    if (b.kind === 'accept') {
+      if (c.joined.has(me.id)) throw new Fail(409, 'Je zit al in dit gesprek op een ander toestel.'); if (callOf(me.id)) throw new Fail(409, 'Je bent al in gesprek.'); if (c.joined.size >= 8) throw new Fail(409, 'Dit gesprek is vol (8 personen).');
+      const peers = [...c.joined]; c.joined.add(me.id); c.ringing.delete(me.id); c.answered ??= Date.now(); if (!c.ringing.size) clearInterval(c.again);
+      push([me.id], { t: 'call', kind: 'taken', call: c.id }); push(peers, { t: 'call', kind: 'joined', call: c.id, user: me.id }); shareCalls(c); return { peers };
+    }
+    if (!c.joined.has(me.id) || !['offer', 'answer', 'ice', 'cam'].includes(b.kind)) throw new Fail(400, 'Ongeldig verzoek.');
+    push(b.kind === 'cam' ? others(c, me.id) : others(c, me.id).filter(i => i === int(b.to)), { t: 'call', kind: b.kind, call: c.id, user: me.id, data: b.data });
   },
+  async groupsave(b, me) {
+    let id = int(b.id); const name = str(b.name, 30), emoji = str(b.emoji, 12) || '⭐', want = [...new Set((Array.isArray(b.members) ? b.members : []).map(int))].slice(0, 100); if (!name) throw new Fail(400, 'Geef de groep een naam.');
+    const ids = (await q('select id from fam_users where id=any($1::int[]) and id<>$2', [want, me.id])).map(r => r.id); if (!ids.length) throw new Fail(400, 'Kies minstens één persoon.');
+    let old = [];
+    if (id) { const g = await chatOf(me, -id); if (g.owner !== me.id) throw new Fail(403, 'Alleen de maker kan deze groep aanpassen.'); old = g.ids; await q('update fam_groups set name=$2,emoji=$3 where id=$1', [id, name, emoji]); await q('delete from fam_group_members where group_id=$1 and user_id<>$2 and not user_id=any($3::int[])', [id, me.id, ids]); for (const c of calls.values()) if (c.chat === -id) for (const x of old) if (!ids.includes(x)) { c.may.delete(x); await quit(c, x, 'hangup'); } }
+    else { brake('groep' + me.id, 20); id = (await q('insert into fam_groups(name,emoji,owner) values($1,$2,$3) returning id', [name, emoji, me.id]))[0].id; }
+    await q('insert into fam_group_members(group_id,user_id,read) select $1,unnest($2::int[]),(select coalesce(max(id),0) from fam_messages) on conflict do nothing', [id, [me.id, ...ids]]);
+    for (const c of calls.values()) if (c.chat === -id) ids.forEach(i => c.may.add(i));
+    push([me.id, ...ids, ...old], { t: 'state' }); const fresh = ids.filter(i => !old.includes(i)); if (fresh.length) tell(fresh, { title: name, body: `${me.name} heeft je toegevoegd aan een groep`, tag: 'chat-' + id, go: 'chat-' + id }); return { id };
+  },
+  async groupleave(b, me) {
+    const g = await chatOf(me, -int(b.id)); for (const c of calls.values()) if (c.chat === g.key) { await quit(c, me.id, 'hangup'); c.may.delete(me.id); }
+    if (b.all === true) { if (g.owner !== me.id) throw new Fail(403, 'Alleen de maker kan de groep verwijderen.'); for (const c of [...calls.values()]) if (c.chat === g.key) { calls.delete(c.id); clearInterval(c.again); clearTimeout(c.limit); push([...c.joined, ...c.ringing], { t: 'call', kind: 'end', call: c.id }); } await q('delete from fam_groups where id=$1', [g.gid]); }
+    else { await q('delete from fam_group_members where group_id=$1 and user_id=$2', [g.gid, me.id]); if (g.owner === me.id) await q('update fam_groups set owner=(select user_id from fam_group_members where group_id=$1 order by joined_at,user_id limit 1) where id=$1', [g.gid]); if (!g.ids.length) await q('delete from fam_groups where id=$1', [g.gid]); }
+    push([me.id, ...g.ids], { t: 'state' }); await purge();
+  },
+  async addsticker(b, me) {
+    const m = (await q(`select id from fam_media where id=$1 and owner=$2 and mime='image/jpeg' and size<200000`, [str(b.media, 64), me.id]))[0]; if (!m) throw new Fail(400, 'Deze sticker lukt niet. Probeer een andere foto.');
+    if ((await q('select count(*) n from fam_stickers'))[0].n >= 120) throw new Fail(400, 'Er zijn al 120 eigen stickers. Verwijder er eerst een.');
+    await q('insert into fam_stickers(user_id,media_id) values($1,$2)', [me.id, m.id]); pushAll({ t: 'state' });
+  },
+  async delsticker(b, me) { const s = (await q('delete from fam_stickers where media_id=$1 and (user_id=$2 or $3) returning media_id', [str(b.media, 64), me.id, me.admin]))[0]; if (!s) throw new Fail(403, 'Dat mag niet.'); if ((await purge(s.media_id)).length) drop(s.media_id); pushAll({ t: 'state' }); },
+  score: (b, me) => games.score(me, str(b.game, 20), int(b.score)),
+  scores: () => games.scores(),
+  async clearworld(b, me) { mustAdmin(me); await games.clearWorld(); },
   async subscribe(b, me, req) {
     let host = ''; try { const u = new URL(b.endpoint); if (u.protocol === 'https:' && !u.port) host = u.hostname; } catch {}
     const k = { p256dh: str(b.keys?.p256dh, 200), auth: str(b.keys?.auth, 100) };
@@ -271,25 +325,27 @@ const api = {
   async storage(b, me) { mustAdmin(me); return { used: +(await q('select coalesce(sum(size),0)::bigint n from fam_media'))[0].n, max: MAX_TOTAL, spots: (await q(`select count(*) n from fam_posts where kind='spotlight'`))[0].n }; },
   async unsend(b, me) {
     const m = (await q('select * from fam_messages where id=$1', [int(b.id)]))[0]; if (!m) return;
-    if (m.sender !== me.id && !(me.admin && !m.receiver)) throw new Fail(403, 'Dat mag niet.');
+    if (m.sender !== me.id && !(me.admin && !m.receiver && !m.group_id)) throw new Fail(403, 'Dat mag niet.');
     await q('delete from fam_messages where id=$1', [m.id]); if (m.media_id && (await purge(m.media_id)).length) drop(m.media_id);
-    if (m.receiver) { push([m.receiver], { t: 'chat', with: m.sender }); push([m.sender], { t: 'chat', with: m.receiver }); } else pushAll({ t: 'chat', with: 0 });
+    if (m.receiver) { push([m.receiver], { t: 'chat', with: m.sender }); push([m.sender], { t: 'chat', with: m.receiver }); } else if (m.group_id) push((await q('select user_id id from fam_group_members where group_id=$1', [m.group_id])).map(r => r.id), { t: 'chat', with: -m.group_id }); else pushAll({ t: 'chat', with: 0 });
   }
 };
+const games = await setupGames({ q, live, push, pushAll, tell, everyoneBut });
 const kick = id => live.get(id)?.forEach(ws => ws.close());
 
 // ---------- bestanden ----------
 const MP = 'node_modules/@mediapipe/tasks-vision/';
 const files = {
   '/': ['public/index.html', 'text/html; charset=utf-8'], '/style.css': ['public/style.css', 'text/css'],
-  '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
+  '/app.js': ['public/app.js', 'text/javascript'], '/call.js': ['public/call.js', 'text/javascript'], '/games.js': ['public/games.js', 'text/javascript'], '/solo.js': ['public/solo.js', 'text/javascript'], '/world.js': ['public/world.js', 'text/javascript'], '/level.js': ['public/level.js', 'text/javascript'], '/stickers.js': ['public/stickers.js', 'text/javascript'],
+  '/vendor/three.mjs': ['node_modules/three/build/three.module.js', 'text/javascript', 1], '/vendor/three.core.js': ['node_modules/three/build/three.core.js', 'text/javascript', 1], '/sw.js': ['public/sw.js', 'text/javascript'], '/camera.js': ['public/camera.js', 'text/javascript'],
   '/manifest.json': ['public/manifest.json', 'application/manifest+json'], '/icon.png': ['public/icon.png', 'image/png'],
   '/vendor/face.tflite': ['public/vendor/face.tflite', 'application/octet-stream', 1],
   '/vendor/vision.mjs': [MP + 'vision_bundle.mjs', 'text/javascript', 1],
   '/vendor/wasm.js': [MP + 'wasm/vision_wasm_internal.js', 'text/javascript', 1],
   '/vendor/wasm.wasm': [MP + 'wasm/vision_wasm_internal.wasm', 'application/wasm', 1]
 };
-const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'call.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
+const VERSION = sha((await Promise.all(['index.html', 'app.js', 'camera.js', 'call.js', 'games.js', 'solo.js', 'world.js', 'level.js', 'stickers.js', 'style.css'].map(f => readFile(new URL('public/' + f, import.meta.url), 'utf8')))).join()).slice(0, 12);
 const loaded = new Map();
 const load = path => { if (!loaded.has(path)) loaded.set(path, readFile(new URL(files[path][0], import.meta.url)).then(async raw => { if (path === '/') raw = Buffer.from(raw.toString().replace('__VERSIE__', VERSION)); const gz = await zip(raw); return { gz, tag: '"' + sha(raw).slice(0, 16) + '"' }; })); return loaded.get(path); };
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -308,15 +364,16 @@ async function handle(req, res) {
   if (path.startsWith('/media/') && req.method === 'GET') {
     const me = await userOf(req), id = path.slice(7);
     const may = me && (await q(`select exists(select 1 from fam_posts where media_id=$1 and (kind='spotlight' or created_at > now() - interval '24 hours')) post,
-      exists(select 1 from fam_messages where media_id=$1 and receiver=$2 and opened_at is null) snap`, [id, me.id]))[0];
-    const m = (may?.post || may?.snap) && await media(id);
+      exists(select 1 from fam_messages where media_id=$1 and snap is not null and receiver=$2 and opened_at is null) snap,
+      exists(select 1 from fam_stickers where media_id=$1) or exists(select 1 from fam_messages where media_id=$1 and audio is not null and (sender=$2 or receiver=$2 or receiver is null and group_id is null or group_id in (select group_id from fam_group_members where user_id=$2))) keep`, [id, me.id]))[0];
+    const m = (may?.post || may?.snap || may?.keep) && await media(id);
     if (!m) throw new Fail(404, 'Niet gevonden');
     // Safari speelt video alleen af als de server stukken (Range) kan sturen.
     const size = m.data.length, r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
     let a = 0, z = size - 1;
     if (r && (r[1] || r[2])) { if (r[1]) { a = +r[1]; if (r[2]) z = Math.min(z, +r[2]); } else a = Math.max(0, size - +r[2]); if (a > z) { res.setHeader('content-range', `bytes */${size}`); throw new Fail(416, 'Range'); } res.statusCode = 206; res.setHeader('content-range', `bytes ${a}-${z}/${size}`); }
     res.setHeader('content-type', m.mime); res.setHeader('content-length', z - a + 1); res.setHeader('accept-ranges', 'bytes');
-    res.setHeader('cache-control', may.post ? 'private, max-age=86400' : 'no-store');
+    res.setHeader('cache-control', may.post || may.keep ? 'private, max-age=86400' : 'no-store');
     return res.end(m.data.subarray(a, z + 1));
   }
   if (path.startsWith('/api/') && req.method === 'POST') {
@@ -347,17 +404,17 @@ const server = http.createServer((req, res) => handle(req, res).catch(e => {
   if (res.headersSent) return res.destroy();
   res.statusCode = e.status || 500; json(res, { error: e.status ? e.message : 'Er ging iets mis. Probeer het opnieuw.' });
 }));
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
 server.on('upgrade', async (req, sock, head) => {
   sock.on('error', () => {});
   try {
     if (req.url !== '/ws' || new URL(req.headers.origin).host !== req.headers.host) return sock.destroy();
     const me = await userOf(req); if (!me) return sock.destroy();
     wss.handleUpgrade(req, sock, head, ws => {
-      ws.alive = true; ws.visible = false; ws.on('message', d => { ws.visible = String(d) === '1'; }); ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
+      ws.alive = true; ws.visible = false; ws.on('message', d => { const s = String(d); if (s === '1' || s === '0') { ws.visible = s === '1'; return; } try { const m = JSON.parse(s); if (m && typeof m === 'object') games.message(ws, me, m); } catch (e) { if (!(e instanceof SyntaxError)) console.error('spel', e.message); } }); ws.on('pong', () => { ws.alive = true; }); ws.on('error', () => {});
       if (!live.has(me.id)) live.set(me.id, new Set()); live.get(me.id).add(ws);
-      for (const c of calls.values()) if (c.to === me.id && !c.answered) ws.send(JSON.stringify(ringMsg(c)));
-      ws.on('close', () => { const s = live.get(me.id); s?.delete(ws); if (!s?.size) { live.delete(me.id); gone(me.id); } });
+      for (const c of calls.values()) if (c.ringing.has(me.id)) ws.send(JSON.stringify(ringMsg(c)));
+      ws.on('close', () => { if (ws.play) games.closed(me.id); const s = live.get(me.id); s?.delete(ws); if (!s?.size) { live.delete(me.id); gone(me.id); } });
     });
   } catch { sock.destroy(); }
 });

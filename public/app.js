@@ -1,5 +1,7 @@
 import { Camera, FILTERS } from '/camera.js';
 import { setupCalls } from '/call.js';
+import { setupGames } from '/games.js';
+import { STICKERS, stickerImg, makeSticker } from '/stickers.js';
 const $ = i => document.getElementById(i), all = s => [...document.querySelectorAll(s)];
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null && k !== false)); return e; };
 const btn = (cls, txt, fn, label) => { const b = el('button', cls, txt); b.type = 'button'; b.onclick = fn; if (label) b.setAttribute('aria-label', label); return b; };
@@ -16,6 +18,8 @@ async function api(name, data = {}, raw) {
 }
 const run = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message || 'Er ging iets mis.'); } };
 const who = id => S.members.find(m => m.id === id) || { id, name: 'Iemand', emoji: '👻' };
+const groupOf = id => S.groups.find(g => g.id === -id);
+const chatInfo = id => id > 0 ? who(id) : id < 0 ? groupOf(id) || { name: 'Groep', emoji: '⭐' } : { name: S.group_name, emoji: '🏠' };
 const av = (e, c = '') => el('span', 'av ' + c, e);
 const ago = d => { const m = Math.max(0, (Date.now() - new Date(d)) / 6e4); return m < 1 ? 'net' : m < 60 ? `${m | 0} min` : m < 1440 ? `${m / 60 | 0} u` : `${m / 1440 | 0} d`; };
 
@@ -37,8 +41,8 @@ async function boot() {
 
 // ---------- live ----------
 let ws, wait = 1000, rt;
-function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; seen(); refresh(); };
-  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'call') return onCall(m); if (m.t === 'note') { if (m.go !== 'chat' + chat && !V) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
+function connect() { ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws'); ws.onopen = () => { wait = 1000; seen(); refresh(); games.reconnect(); };
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === 'call') return onCall(m); if (['w', 'game', 'draw', 'rooms'].includes(m.t)) return games.receive(m); if (m.t === 'calls') { if (S) { S.calls = m.calls; render(); } return; } if (m.t === 'note') { if (m.go !== 'chat' + chat && !V && !((games.active || tab === 'games') && m.go === 'games') && !phone.active) toast(`${m.title}: ${m.body}`, () => jump(m.go)); return; } refresh(); if (m.t === 'chat' && chat === m.with) loadChat(); };
   ws.onclose = () => { if (S) { refresh(); setTimeout(connect, wait); wait = Math.min(20000, wait * 2); } }; }
 const seen = () => { if (ws?.readyState === 1) ws.send(document.hidden ? '0' : '1'); };
 function refresh() { clearTimeout(rt); rt = setTimeout(async () => { try { const n = await api('state'); if (S) { S = n; render(); update(); } } catch {} }, 150); }
@@ -49,7 +53,7 @@ const mem = (k, v) => { try { return v === undefined ? sessionStorage.getItem(k)
 let touched = 0, ut; for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => { touched = Date.now(); }, true);
 function update() {
   clearTimeout(ut); if (!S?.version || S.version === VER || mem('versie') === S.version || mem('versie') === 'geen') return;
-  const busy = phone.active || !$('edit').hidden || recording || sending || V || $('sheet').open || $('text').value.trim() || (!document.hidden && Date.now() - touched < 8000);
+  const busy = phone.active || games.active || rec || !$('edit').hidden || recording || sending || V || $('sheet').open || $('text').value.trim() || (!document.hidden && Date.now() - touched < 8000);
   if (busy) { ut = setTimeout(update, 3000); return; }
   mem('versie', S.version); mem('bijgewerkt', '1'); location.replace('/?go=' + (chat != null ? 'chat' + chat : tab));
 }
@@ -57,26 +61,28 @@ setInterval(() => { if (S && !document.hidden) refresh(); }, 10 * 60e3);
 
 // ---------- navigatie ----------
 const cam = new Camera($('cam'), t => { $('camStatus').textContent = t; $('camStatus').hidden = !t; });
-const camOn = () => !!S && !phone.active && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
-const phone = setupCalls({ api, who, toast, ice: () => S.ice, changed: () => { syncCam(); all('#spot video').forEach(v => v.pause()); if (!phone.active) refresh(); } });
-function onCall(m) { if (m.kind === 'ring' && !phone.active) { if (recording) endRec(true); if ($('sheet').open) $('sheet').close(); if (V) endView(); } phone.receive(m); }
+const camOn = () => !!S && !phone.active && !games.active && tab === 'camera' && !document.hidden && $('edit').hidden && $('chat').hidden && $('view').hidden;
+const games = setupGames({ $, el, btn, fill: (b, ...k) => fill(b, ...k), av, api, who, me: () => S.me.id, toast, sheet, run, ws: () => ws, changed: () => syncCam() });
+const phone = setupCalls({ api, who, chatInfo, toast, ice: () => S.ice, changed: () => { syncCam(); all('#spot video').forEach(v => v.pause()); if (!phone.active) refresh(); } });
+function onCall(m) { if (m.kind === 'ring' && !phone.active) { if (recording) endRec(true); stopRec(); player.pause(); if ($('sheet').open) $('sheet').close(); if (V) endView(); } phone.receive(m); }
 let was = false; function syncCam() { const on = camOn(); if (on && !was) cam.start(); if (!on && was) { if (recording) endRec(true); cam.stop(); } was = on; }
 document.addEventListener('visibilitychange', () => { seen(); syncCam(); if (document.hidden) all('#spot video').forEach(v => v.pause()); else { if (S) refresh(); watchSpot(); } });
-function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
+function go(v) { tab = v; for (const n of ['camera', 'chats', 'stories', 'spot', 'games']) $('v-' + n).hidden = n !== v; all('#nav button').forEach(b => b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')); if (v === 'games') games.hub(); if (v === 'spot') loadSpot(); else { spotIO?.disconnect(); $('spot').replaceChildren(); } if (v !== 'camera') target = null; syncCam(); }
 all('#nav button').forEach(b => { b.onclick = () => go(b.dataset.v); });
-all('[data-close]').forEach(b => { b.onclick = () => { $(b.dataset.close).hidden = true; chat = null; refresh(); syncCam(); }; });
+all('[data-close]').forEach(b => { b.onclick = () => { $(b.dataset.close).hidden = true; chat = null; stopRec(); player.pause(); refresh(); syncCam(); }; });
 
 function render() {
   $('meBtn').textContent = S.me.emoji;
   const unread = Object.fromEntries(S.unread.map(u => [u.sender, u])), last = Object.fromEntries(S.last.map(m => [m.other, m]));
-  const n = S.unread.reduce((a, u) => a + u.n, S.group); badge('chats', n);
+  const n = S.unread.reduce((a, u) => a + u.n, S.group) + S.groups.reduce((a, g) => a + g.n, 0);
+  if (chat < 0 && !groupOf(chat)) { chat = null; $('chat').hidden = true; stopRec(); toast('Je zit niet meer in deze groep.'); syncCam(); } badge('chats', n);
   const others = S.members.filter(m => m.id !== S.me.id).sort((a, b) => new Date(last[b.id]?.at || 0) - new Date(last[a.id]?.at || 0));
-  const line = (m, u) => { if (u?.snap) return 'Nieuwe snap'; if (!m) return 'Zeg hallo'; const mine = m.from === S.me.id, p = !m.to && !mine ? who(m.from).name + ': ' : mine ? 'Jij: ' : ''; return (m.snap ? mine ? m.opened ? 'Snap geopend' : 'Snap verstuurd' : 'Snap bekeken' : p + m.body) + ' · ' + ago(m.at); };
-  const row = (id, e, name, m, u) => { const c = u?.n; return fill(btn('row' + (c ? ' new' : ''), '', () => openChat(id)), av(e), el('span', '', el('strong', '', name), el('small', '', line(m, u))), c ? el('span', 'badge', String(c)) : null); };
+  const line = (m, u) => { if (u?.snap) return 'Nieuwe snap'; if (!m) return 'Zeg hallo'; const mine = m.from === S.me.id, p = m.to <= 0 && !mine ? who(m.from).name + ': ' : mine ? 'Jij: ' : ''; return (m.snap ? mine ? m.opened ? 'Snap geopend' : 'Snap verstuurd' : 'Snap bekeken' : p + (m.audio ? '🎤 Spraakbericht' : m.sticker ? 'Sticker' : m.body)) + ' · ' + ago(m.at); };
+  const row = (id, e, name, m, u) => { const c = u?.n, live = callIn(id); return fill(btn('row' + (c ? ' new' : ''), '', () => openChat(id)), av(e), el('span', '', el('strong', '', name), el('small', '', live ? '📞 Gesprek bezig, tik om mee te doen' : line(m, u))), c ? el('span', 'badge', String(c)) : null); };
   navigator.setAppBadge?.(n).catch(() => {});
   const nag = !['aan', 'geen'].includes(pushState()) ? fill(btn('row nag', '', askPush), av('🔔'), el('span', '', el('strong', '', 'Zet meldingen aan'), el('small', '', 'Dan mis je geen snap, ook als de app dicht is'))) : null;
-  $('chatList').replaceChildren(...(nag ? [nag] : []), row(0, '🏠', S.group_name, last[0], { n: S.group }), ...others.map(m => row(m.id, m.emoji, m.name, last[m.id], unread[m.id])));
-  if (!others.length) { const d = el('div', 'empty', el('p', '', 'Je bent hier nog alleen. Stuur je familie de uitnodiging.')); d.append(btn('cta', 'Mensen toevoegen', invite)); $('chatList').append(d); }
+  $('chatList').replaceChildren(...(nag ? [nag] : []), row(0, '🏠', S.group_name, last[0], { n: S.group }), ...S.groups.slice().sort((a, b) => new Date(last[-b.id]?.at || 0) - new Date(last[-a.id]?.at || 0)).map(g => row(-g.id, g.emoji, g.name, last[-g.id], { n: g.n })), ...others.map(m => row(m.id, m.emoji, m.name, last[m.id], unread[m.id])));
+  joinBar(); if (!others.length) { const d = el('div', 'empty', el('p', '', 'Je bent hier nog alleen. Stuur je familie de uitnodiging.')); d.append(btn('cta', 'Mensen toevoegen', invite)); $('chatList').append(d); }
   // verhalen
   const by = new Map(); for (const p of S.stories) by.set(p.author, [...(by.get(p.author) || []), p]);
   const mine = by.get(S.me.id), rest = [...by].filter(([a]) => a !== S.me.id).sort((a, b) => a[1].every(p => p.seen) - b[1].every(p => p.seen)); badge('stories', rest.filter(([, l]) => l.some(p => !p.seen)).length);
@@ -84,6 +90,8 @@ function render() {
   $('storyList').replaceChildren(mine ? sr(S.me.id, mine) : fill(btn('row', '', () => go('camera')), av('➕'), el('span', '', el('strong', '', 'Mijn verhaal'), el('small', '', 'Zet er iets op, 24 uur te zien'))), ...rest.map(([a, l]) => sr(a, l)));
   if (!rest.length) $('storyList').append(el('p', 'empty', 'Nog geen verhalen van je familie.'));
 }
+const callIn = id => S.calls.find(c => c.chat === id && !c.joined.includes(S.me.id));
+function joinBar() { const c = chat != null && callIn(chat), b = $('joinBar'); b.hidden = !c; if (!c) return; b.textContent = `${c.video ? '🎥' : '📞'} ${c.joined.map(i => who(i).name).join(', ')} ${c.joined.length > 1 ? 'zijn' : 'is'} aan het bellen. Doe mee`; b.onclick = () => { stopRec(); player.pause(); phone.join(c); }; }
 const fill = (b, ...k) => { b.replaceChildren(...k.filter(Boolean)); return b; };
 const badge = (v, n) => { const b = document.querySelector(`#nav [data-v=${v}] b`); b.hidden = !n; b.textContent = n > 99 ? '99+' : n; };
 
@@ -128,23 +136,59 @@ let sending = false; async function deliver(to, story, spotlight) { if (sending)
   try { const caption = E.cap?.value.trim() || '', y = E.y, { id } = await api('media', 0, await bake()); await api('snap', { media: id, to, story, spotlight, caption, y }); $('sheet').close(); closeEdit(); const back = target; target = null; toast('Verstuurd'); refresh(); if (back) openChat(back); } finally { sending = false; } }
 $('eNext').onclick = run(async () => { if (target) return deliver([target], false, false); const pick = new Set();
   const row = (k, e, n, sub) => { const b = fill(btn('row', '', () => { pick.has(k) ? pick.delete(k) : pick.add(k); b.setAttribute('aria-checked', pick.has(k)); send.disabled = !pick.size; }), av(e), el('span', '', el('strong', '', n), sub ? el('small', '', sub) : null), el('span', 'check')); b.setAttribute('role', 'checkbox'); b.setAttribute('aria-checked', false); return b; };
-  const others = S.members.filter(m => m.id !== S.me.id), people = others.map(m => row(m.id, m.emoji, m.name)), send = btn('cta', 'Versturen', run(async () => { send.disabled = true; try { await deliver([...pick].filter(Number.isInteger), pick.has('story'), pick.has('spot')); } finally { send.disabled = !pick.size; } })); send.disabled = true;
-  sheet('Versturen naar', row('story', '🌙', 'Mijn verhaal', 'De familie ziet het 24 uur'), row('spot', '🔦', 'Spotlight', 'Blijft staan voor de hele familie'), el('h3', '', 'Eén keer te bekijken door'), ...(people.length ? people : [el('p', '', 'Nog niemand. Nodig eerst je familie uit.')]), people.length > 1 ? btn('small', 'Iedereen kiezen', () => people.forEach(b => b.getAttribute('aria-checked') === 'false' && b.click())) : null, el('div', 'stick', send)); send.style.width = '100%'; });
+  const others = S.members.filter(m => m.id !== S.me.id), people = others.map(m => row(m.id, m.emoji, m.name)), teams = S.groups.map(g => row('g' + g.id, g.emoji, g.name, 'Iedereen in deze groep')), send = btn('cta', 'Versturen', run(async () => { send.disabled = true; try { await deliver([...new Set([...pick].flatMap(k => Number.isInteger(k) ? k : String(k)[0] === 'g' ? S.groups.find(g => 'g' + g.id === k)?.members.filter(i => i !== S.me.id) || [] : []))], pick.has('story'), pick.has('spot')); } finally { send.disabled = !pick.size; } })); send.disabled = true;
+  sheet('Versturen naar', row('story', '🌙', 'Mijn verhaal', 'De familie ziet het 24 uur'), row('spot', '🔦', 'Spotlight', 'Blijft staan voor de hele familie'), el('h3', '', 'Eén keer te bekijken door'), ...teams, ...(people.length ? people : [el('p', '', 'Nog niemand. Nodig eerst je familie uit.')]), people.length > 1 ? btn('small', 'Iedereen kiezen', () => people.forEach(b => b.getAttribute('aria-checked') === 'false' && b.click())) : null, el('div', 'stick', send)); send.style.width = '100%'; });
 function sheet(title, ...k) { const d = $('sheet'); const h = el('h2', '', title); h.tabIndex = -1; h.autofocus = true; h.style.outline = 'none'; d.replaceChildren(h, ...k.filter(Boolean), T); if (!d.open) d.showModal(); d.scrollTop = 0; }
 $('sheet').onclick = e => { if (e.target === $('sheet') && e.clientY < $('sheet').getBoundingClientRect().top) $('sheet').close(); }; $('sheet').onclose = () => document.body.append(T);
 
 // ---------- chat ----------
-const openChat = run(async id => { chat = id; $('chatName').textContent = id ? who(id).name : S.group_name; for (const b of ['chatCam', 'chatCall', 'chatVideo']) $(b).hidden = !id; $('msgs').replaceChildren(); $('chat').hidden = false; syncCam(); await loadChat(); });
+const openChat = run(async id => { chat = id; stopRec(); player.pause(); $('chatName').textContent = chatInfo(id).name; $('chatCam').hidden = id <= 0; $('chatInfo').hidden = id >= 0; joinBar(); $('msgs').replaceChildren(); $('chat').hidden = false; syncCam(); await loadChat(); });
 async function loadChat() { const id = chat, list = await api('chat', { with: id }); if (chat !== id) return; const M = $('msgs'), low = !M.children.length || M.scrollHeight - M.scrollTop - M.clientHeight < 140; let prev;
   M.replaceChildren(...list.map(m => { const mine = m.from === S.me.id, t = el('time', '', new Date(m.at).toLocaleString('nl', { ...(Date.now() - new Date(m.at) > 72e6 && { day: 'numeric', month: 'short' }), hour: '2-digit', minute: '2-digit' })); let b;
     if (m.snap) { const what = m.snap.startsWith('video') ? 'video' : 'foto'; if (!mine && m.media) { b = btn('b snap open', '', () => openSnap(m)); b.append(`Tik om de ${what} te bekijken`, t); } else b = el('div', 'b snap' + (mine ? ' ik' : ''), mine ? m.opened ? '👀 Geopend' : `📤 ${what === 'video' ? 'Video' : 'Foto'} verstuurd` : 'Snap bekeken', t); }
-    else { b = el('div', 'b' + (mine ? ' ik' : '')); if (!id && !mine && prev !== m.from) b.append(el('b', '', who(m.from).name)); b.append(m.body, t); }
-    if (mine || (S.me.admin && !id)) { b.tabIndex = 0; b.setAttribute('role', 'button'); b.onclick = run(async () => { if (getSelection().toString() || !confirm(mine ? 'Dit bericht verwijderen voor iedereen?' : `Bericht van ${who(m.from).name} verwijderen?`)) return; await api('unsend', { id: m.id }); await loadChat(); }); b.onkeydown = e => { if (e.key === 'Enter') b.click(); }; } prev = m.from; return b; }));
-  if (!list.length) M.append(el('p', 'empty', id ? 'Nog geen berichten. Stuur een snap of zeg hallo.' : 'Hier praat je met de hele familie.')); if (low) M.scrollTop = 1e9; refresh(); }
-$('say').onsubmit = run(async e => { e.preventDefault(); const t = $('text'), v = t.value.trim(), id = chat; if (!v) return; t.value = ''; grow(); try { await api('message', { to: id, body: v }); await loadChat(); $('msgs').scrollTop = 1e9; } catch (x) { if (!t.value) t.value = v; throw x; } });
-const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.height = t.scrollHeight + 4 + 'px'; }; $('text').oninput = grow; $('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) { e.preventDefault(); $('say').requestSubmit(); } };
-$('chatCall').onclick = () => phone.start(chat, false); $('chatVideo').onclick = () => phone.start(chat, true);
+    else { b = el('div', 'b' + (mine ? ' ik' : '') + (m.sticker ? ' stick2' : '')); if (id <= 0 && !mine && prev !== m.from) b.append(el('b', '', who(m.from).name)); b.append(m.audio ? voice(m) : m.sticker ? stickerImg(m.sticker) : m.body, t); }
+    if (mine || (S.me.admin && !id)) { b.tabIndex = 0; b.setAttribute('role', 'button'); b.onclick = run(async () => { if (getSelection().toString() || !confirm(mine ? 'Dit bericht verwijderen voor iedereen?' : `Bericht van ${who(m.from).name} verwijderen?`)) return; await api('unsend', { id: m.id }); await loadChat(); }); b.onkeydown = e => { if (e.key === 'Enter' && e.target === b) b.click(); }; } prev = m.from; return b; }));
+  if (!list.length) M.append(el('p', 'empty', id > 0 ? 'Nog geen berichten. Stuur een snap of zeg hallo.' : id ? 'Deze groep is nieuw. Zeg hallo!' : 'Hier praat je met de hele familie.')); if (low) M.scrollTop = 1e9; refresh(); }
+$('say').onsubmit = run(async e => { e.preventDefault(); const t = $('text'), v = t.value.trim(), id = chat; if (!v) return; t.value = ''; grow(); try { await api('message', { to: id, body: v }); await loadChat(); $('msgs').scrollTop = 1e9; } catch (x) { if (!t.value) { t.value = v; grow(); } throw x; } });
+const sayBtns = () => { const v = !!$('text').value.trim(); $('mic').hidden = v; $('sendBtn').hidden = !v; };
+const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.height = t.scrollHeight + 4 + 'px'; sayBtns(); }; $('text').oninput = () => { grow(); sayBtns(); }; $('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) { e.preventDefault(); $('say').requestSubmit(); } };
+const ring = video => { if (chat == null) return; stopRec(); player.pause(); const c = callIn(chat); if (c) return phone.join(c); if (chat <= 0 && !confirm(`${chatInfo(chat).name} bellen? Bij iedereen gaat de telefoon.`)) return; phone.start(chat, video); };
+$('chatCall').onclick = () => ring(false); $('chatVideo').onclick = () => ring(true);
 $('chatCam').onclick = () => { const t = chat; chat = null; $('chat').hidden = true; go('camera'); target = t; toast('Maak een snap voor ' + who(t).name); };
+
+// ---------- spraakberichten ----------
+const player = new Audio(); let playing = null; const secs = s => `${s / 60 | 0}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function drawPlayer() { all('.voice').forEach(v => { const on = +v.dataset.id === playing, d = +v.dataset.dur; v.firstChild.textContent = on && !player.paused ? '⏸' : '▶'; v.firstChild.setAttribute('aria-label', on && !player.paused ? 'Pauze' : 'Afspelen'); v.querySelector('i').style.width = (on ? Math.min(100, player.currentTime / d * 100) : 0) + '%'; v.lastChild.textContent = secs(on ? player.currentTime : d); }); }
+for (const e of ['timeupdate', 'play', 'pause']) player.addEventListener(e, drawPlayer); player.onended = () => { playing = null; drawPlayer(); };
+function voice(m) { const b = btn('vplay', '▶', e => { e.stopPropagation(); if (playing === m.id) return player.paused ? player.play().catch(() => {}) : player.pause(); playing = m.id; player.src = '/media/' + m.media; player.play().catch(e => { if (e.name !== 'AbortError') { playing = null; drawPlayer(); toast('Dit spraakbericht speelt niet af op dit toestel.'); } }); }, 'Afspelen'), v = el('div', 'voice', b, el('span', '', el('i')), el('small', '', '')); v.dataset.id = m.id; v.dataset.dur = Math.max(1, m.dur || 1); queueMicrotask(drawPlayer); return v; }
+let rec = null;
+const recMime = () => ['audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'].find(t => window.MediaRecorder?.isTypeSupported(t));
+$('mic').onclick = run(async () => { if (rec || phone.active) return; const mime = recMime(); if (!mime || !navigator.mediaDevices) throw new Error('Opnemen kan niet in deze browser.'); player.pause(); const my = rec = { chat, parts: [] }; let s;
+  try { s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch { if (rec === my) rec = null; throw new Error('Geef Spookie toestemming voor de microfoon om een spraakbericht te maken.'); }
+  if (rec !== my) return s.getTracks().forEach(t => t.stop()); my.s = s; const r = my.r = new MediaRecorder(s, { mimeType: mime, audioBitsPerSecond: 32000 }); r.ondataavailable = e => e.data.size && my.parts.push(e.data); r.start(1000); my.t0 = Date.now(); $('recBar').hidden = false; $('say').hidden = true;
+  const f = () => { const t = (Date.now() - my.t0) / 1000; $('recTime').textContent = secs(t); if (t >= 180) sendRec(); }; f(); my.i = setInterval(f, 250); });
+function stopRec() { const my = rec; rec = null; if (!my) return null; clearInterval(my.i); $('recBar').hidden = true; $('say').hidden = false; if (!my.r) return null; my.dur = (Date.now() - my.t0) / 1000; const end = new Promise(ok => { my.r.onstop = ok; }); if (my.r.state !== 'inactive') my.r.stop(); my.s.getTracks().forEach(t => t.stop()); my.end = end; return my; }
+const sendRec = run(async () => { const my = stopRec(); if (!my) return; if (my.dur < .7) return toast('Dat was te kort. Praat wat langer.'); await my.end; const b = new Blob(my.parts, { type: my.r.mimeType.split(';')[0] }); if (!b.size) throw new Error('De opname is niet gelukt.'); toast('Versturen…'); const { id } = await api('media', 0, b); await api('message', { to: my.chat, audio: id, dur: my.dur }); T.hidden = true; if (chat === my.chat) { await loadChat(); $('msgs').scrollTop = 1e9; } });
+$('recSend').onclick = sendRec; $('recStop').onclick = () => { stopRec(); }; document.addEventListener('visibilitychange', () => { if (document.hidden && rec) { stopRec(); toast('De opname is gestopt.'); } });
+
+// ---------- stickers ----------
+$('stk').onclick = () => stickers();
+function stickers(del) { const to = chat, send = id => run(async () => { $('sheet').close(); await api('message', { to, sticker: id }); if (chat === to) { await loadChat(); $('msgs').scrollTop = 1e9; } });
+  const grid = (l, f) => el('div', 'stickers', ...l.map(id => { const i = stickerImg(id), b = btn('', '', f(id), i.alt); i.alt = ''; b.append(i); return b; })), own = S.stickers.filter(s => !del || s.u === S.me.id || S.me.admin).map(s => 'm:' + s.media);
+  const wipeOne = id => run(async () => { if (!confirm('Deze sticker verwijderen voor iedereen?')) return; await api('delsticker', { media: id.slice(2) }); S = await api('state'); render(); stickers(S.stickers.length > 0); });
+  if (del) return sheet('Tik op een sticker om die weg te halen', own.length ? grid(own, wipeOne) : el('p', '', 'Je hebt geen eigen stickers.'), btn('cta', 'Klaar', () => stickers()));
+  sheet('Stickers', el('h3', '', 'Van de familie'), own.length ? grid(own, send) : el('p', '', 'Maak stickers van je eigen foto\'s. Iedereen in de familie kan ze gebruiken.'), el('div', 'acts', btn('small', '➕ Sticker van foto', () => $('stkFile').click()), own.length ? btn('small', 'Weghalen', () => stickers(true)) : null), el('h3', '', 'Spookie'), grid(STICKERS.map(s => s.id), send), btn('link', 'Sluiten', () => $('sheet').close())); }
+$('stkFile').onchange = run(async () => { const f = $('stkFile').files[0]; $('stkFile').value = ''; if (!f) return; let b; try { b = await makeSticker(f); } catch { throw new Error('Deze foto kan niet geopend worden.'); } const { id } = await api('media', 0, b); await api('addsticker', { media: id }); S = await api('state'); render(); if (chat != null) stickers(); toast('Sticker gemaakt'); });
+
+// ---------- eigen groepen ----------
+const GEMO = ['⭐', '👯', '👨‍👩‍👧', '⚽', '🎮', '🍕', '🎂', '🏖️', '🎵', '📚', '🏋️', '🤫', '💖', '🐾', '🚗', '🕌'];
+$('newGroup').onclick = () => groupForm(null); $('chatInfo').onclick = () => groupInfo(groupOf(chat));
+function groupForm(g) { const others = S.members.filter(m => m.id !== S.me.id); if (!others.length) return toast('Nodig eerst je familie uit.'); const pick = new Set(g ? g.members.filter(i => i !== S.me.id) : []); let emoji = g?.emoji || GEMO[0];
+  const f = el('form'), l = el('label', '', 'Naam van de groep'), i = el('input'); i.id = l.htmlFor = 'gname'; i.maxLength = 30; i.required = true; i.value = g?.name || ''; const e = el('div', 'emoji'); for (const x of GEMO) { const b = btn('', x, () => { emoji = x; [...e.children].forEach(c => c.setAttribute('aria-pressed', c === b)); }, 'Plaatje ' + x); b.setAttribute('aria-pressed', x === emoji); e.append(b); }
+  const ok = el('button', 'cta', g ? 'Opslaan' : 'Groep maken'), P = others.map(m => { const b = fill(btn('row', '', () => { pick.has(m.id) ? pick.delete(m.id) : pick.add(m.id); b.setAttribute('aria-checked', pick.has(m.id)); ok.disabled = !pick.size; }), av(m.emoji), el('span', '', el('strong', '', m.name)), el('span', 'check')); b.setAttribute('role', 'checkbox'); b.setAttribute('aria-checked', pick.has(m.id)); return b; }); ok.disabled = !pick.size;
+  f.append(l, i, el('h3', '', 'Plaatje'), e, el('h3', '', 'Wie doet mee?'), ...P, el('div', 'stick', ok)); f.onsubmit = run(async ev => { ev.preventDefault(); ok.disabled = true; try { const { id } = await api('groupsave', { id: g?.id, name: i.value, emoji, members: [...pick] }); S = await api('state'); render(); $('sheet').close(); openChat(-id); toast(g ? 'Groep aangepast' : 'Groep gemaakt'); } finally { ok.disabled = false; } }); sheet(g ? 'Groep aanpassen' : 'Nieuwe groep', f, btn('link', 'Annuleren', () => $('sheet').close())); }
+function groupInfo(g) { if (!g) return; const mine = g.owner === S.me.id, bye = (all, q) => run(async () => { if (!confirm(q)) return; await api('groupleave', { id: g.id, all }); chat = null; $('sheet').close(); $('chat').hidden = true; S = await api('state'); render(); syncCam(); });
+  sheet(`${g.emoji} ${g.name}`, el('p', '', 'Alleen deze mensen zien wat hier staat.'), ...g.members.map(i => el('div', 'row', av(who(i).emoji), el('span', '', el('strong', '', who(i).name + (i === S.me.id ? ' (jij)' : '')), i === g.owner ? el('small', '', 'Maker') : null))), el('div', 'acts', mine ? btn('small', 'Aanpassen', () => groupForm(g)) : null, btn('small', 'Groep verlaten', bye(false, 'Deze groep verlaten?')), mine ? btn('small warn', 'Groep verwijderen', bye(true, 'De groep en alle berichten verwijderen voor iedereen?')) : null), btn('cta', 'Sluiten', () => $('sheet').close())); }
 
 // ---------- bekijken ----------
 let V = null;
@@ -189,7 +233,7 @@ const askPush = run(async () => { const st = pushState(), close = () => btn('cta
   if (st === 'geblokkeerd') return sheet('Meldingen zijn geblokkeerd', el('p', '', 'Zet meldingen voor Spookie weer aan in de instellingen van je telefoon of browser, en open de app daarna opnieuw.'), close());
   if (st === 'aan') { await api('unsubscribe'); store('push', '0'); toast('Meldingen uit'); } else { try { await turnOn(); } catch (e) { render(); throw e.name === 'AbortError' ? new Error('Aanzetten is niet gelukt. Probeer het opnieuw.') : e; } toast('Meldingen aan'); }
   render(); if ($('sheet').open) profile(); });
-function jump(g) { if (!S || phone.active || !$('edit').hidden) return; if ($('sheet').open) $('sheet').close(); if (V) endView(); chat = null; $('chat').hidden = true; const m = /^chat(\d+)$/.exec(g); if (m) { go('chats'); if (+m[1] !== S.me.id) openChat(+m[1]); } else if (['chats', 'stories', 'spot'].includes(g)) go(g); }
+function jump(g) { if (!S || phone.active || !$('edit').hidden) return; if ($('sheet').open) $('sheet').close(); if (V) endView(); if (games.active) games.close(); stopRec(); chat = null; $('chat').hidden = true; const m = /^chat(-?\d+)$/.exec(g); if (m) { go('chats'); if (+m[1] !== S.me.id) openChat(+m[1]); } else if (['chats', 'stories', 'spot', 'games'].includes(g)) go(g); }
 navigator.serviceWorker?.addEventListener('message', e => jump(e.data?.go));
 
 // ---------- profiel en uitnodigen ----------
@@ -215,7 +259,7 @@ const familySettings = run(async () => { const o = await api('storage'), mb = n 
   const again = run(async (d, t) => { await api('family', d); S = await api('state'); render(); toast(t); familySettings(); });
   sheet('Familie-instellingen', field('Naam van de groepschat', S.group_name, 30, v => api('family', { group: v }), 'Naam gewijzigd'), el('h3', '', 'Uitnodigen'), el('p', '', S.open ? `Familiecode: ${S.code}` : 'Er kunnen nu geen nieuwe mensen bij.'),
     el('div', 'acts', S.open ? btn('small', 'Link delen', invite) : null, S.open ? btn('small', 'Nieuwe code maken', () => confirm('Een nieuwe code maken? Oude uitnodigingslinks werken dan niet meer. Wie al meedoet, blijft gewoon.') && again({ newcode: true }, 'Nieuwe code gemaakt')) : null, btn('small', S.open ? 'Aanmelden sluiten' : 'Aanmelden openen', () => again({ open: !S.open }, S.open ? 'Aanmelden is gesloten' : 'Aanmelden is open'))),
-    el('h3', '', 'Opslag'), el('p', '', `${mb(o.used)} van ${mb(o.max)} gebruikt, ${o.spots} op Spotlight`), bar, el('p', 'fine', 'Verhalen en berichten op Spotlight verwijder je met het prullenbakje. Een bericht in de familiechat verwijder je door erop te tikken.'), back()); });
+    el('h3', '', 'Spookie World'), el('div', 'acts', btn('small warn', 'Alle gebouwde blokken weghalen', run(async () => { if (!confirm('Alles wat de familie gebouwd heeft weghalen? Dit kan niet terug.')) return; await api('clearworld'); toast('De wereld is weer leeg'); }))), el('h3', '', 'Opslag'), el('p', '', `${mb(o.used)} van ${mb(o.max)} gebruikt, ${o.spots} op Spotlight`), bar, el('p', 'fine', 'Verhalen en berichten op Spotlight verwijder je met het prullenbakje. Een bericht in de familiechat verwijder je door erop te tikken.'), back()); });
 function leave() { const f = el('form'), l = el('label', '', 'Je wachtwoord'), i = el('input'); i.type = 'password'; i.id = l.htmlFor = 'lp'; i.autocomplete = 'current-password'; f.append(l, i, el('button', 'cta', 'Definitief verwijderen')); f.onsubmit = run(async e => { e.preventDefault(); await api('leave', { password: i.value }); S = null; location.reload(); }); sheet('Account verwijderen', el('p', '', "Al je foto's, verhalen en berichten verdwijnen. Dit kan niet ongedaan worden gemaakt."), f, back()); }
 function passwd() { const f = el('form'), a = el('input'), b = el('input'); for (const [i, t, c, id] of [[a, 'Huidig wachtwoord', 'current-password', 'p1'], [b, 'Nieuw wachtwoord', 'new-password', 'p2']]) { i.type = 'password'; i.autocomplete = c; i.id = id; const l = el('label', '', t); l.htmlFor = id; f.append(l, i); } f.append(el('button', 'cta', 'Opslaan')); f.onsubmit = run(async e => { e.preventDefault(); await api('password', { old: a.value, next: b.value }); $('sheet').close(); toast('Wachtwoord gewijzigd'); }); sheet('Wachtwoord wijzigen', f, back()); }
 
