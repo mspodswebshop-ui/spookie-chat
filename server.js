@@ -179,7 +179,7 @@ const api = {
     // Apps van voor de automatische updates sturen geen versie; zij herladen bij een 401 en halen zo de nieuwe app op.
     if (typeof b.v !== 'string') throw new Fail(401, 'Er is een nieuwe versie.');
     const [members, last, unread, group, stories, groups, stickers] = await Promise.all([
-      q('select id,name,emoji,admin,owner from fam_users order by lower(name)'),
+      q('select id,name,emoji,photo,admin,owner from fam_users order by lower(name)'),
       q(`select distinct on (other) * from (select *, case when group_id is not null then -group_id when receiver is null then 0 when sender=$1 then receiver else sender end other
          from fam_messages where (receiver is null and group_id is null) or sender=$1 and receiver is not null or receiver=$1 or group_id in (select group_id from fam_group_members where user_id=$1)) x order by other, id desc`, [me.id]),
       q(`select sender, count(*) n, bool_or(snap is not null) snap from fam_messages where receiver=$1 and opened_at is null group by sender`, [me.id]),
@@ -188,7 +188,7 @@ const api = {
       q(`select g.id,g.name,g.emoji,g.owner,(select array_agg(user_id) from fam_group_members where group_id=g.id) members,(select count(*) from fam_messages where group_id=g.id and sender<>$1 and id>m.read) n from fam_groups g join fam_group_members m on m.group_id=g.id and m.user_id=$1 order by g.id`, [me.id]),
       q('select media_id media,user_id u from fam_stickers order by id desc')
     ]);
-    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, ice: ICE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories, groups, stickers, calls: callsFor(me.id) };
+    return { version: VERSION, me: { id: me.id, name: me.name, emoji: me.emoji, photo: me.photo, admin: me.admin, owner: me.owner }, code: conf.open === '1' ? conf.code : '', open: conf.open === '1', group_name: conf.group, vapid: VAPID?.publicKey || null, ice: ICE, members, last: last.map(m => ({ ...shape(m), other: m.other })), unread, group: group[0].n, stories, groups, stickers, calls: callsFor(me.id) };
   },
   async chat(b, me) {
     const c = await chatOf(me, int(b.with)), w = c.key;
@@ -293,6 +293,13 @@ const api = {
   },
   async unsubscribe(b, me, req) { await q('delete from fam_push where session_id=$1', [sha(cookie(req))]); },
   async profile(b, me) { await q('update fam_users set emoji=$2 where id=$1', [me.id, str(b.emoji, 12) || '👻']); pushAll({ t: 'state' }); },
+  // Zonder media: foto weghalen. Een beheerder mag dat ook bij een ander.
+  async photo(b, me) {
+    const u = b.user && int(b.user) !== me.id ? await target(me, b.user) : me; let id = null;
+    if (b.media) { if (u !== me) throw new Fail(403, 'Dat mag niet.'); id = (await q(`select id from fam_media where id=$1 and owner=$2 and mime='image/jpeg' and size<300000`, [str(b.media, 64), me.id]))[0]?.id; if (!id) throw new Fail(400, 'Deze foto lukt niet. Probeer een andere.'); }
+    const old = (await q('select photo from fam_users where id=$1', [u.id]))[0]?.photo; await q('update fam_users set photo=$2 where id=$1', [u.id, id]);
+    if (old && old !== id && (await purge(old)).length) drop(old); pushAll({ t: 'state' });
+  },
   async password(b, me, req) {
     brake('pw' + me.id, 10);
     if (typeof b.next !== 'string' || b.next.length < 8) throw new Fail(400, 'Kies een wachtwoord van minstens 8 tekens.');
@@ -367,7 +374,7 @@ async function handle(req, res) {
     const me = await userOf(req), id = path.slice(7);
     const may = me && (await q(`select exists(select 1 from fam_posts where media_id=$1 and (kind='spotlight' or created_at > now() - interval '24 hours')) post,
       exists(select 1 from fam_messages where media_id=$1 and snap is not null and receiver=$2 and opened_at is null) snap,
-      exists(select 1 from fam_stickers where media_id=$1) or exists(select 1 from fam_messages where media_id=$1 and audio is not null and (sender=$2 or receiver=$2 or receiver is null and group_id is null or group_id in (select group_id from fam_group_members where user_id=$2))) keep`, [id, me.id]))[0];
+      exists(select 1 from fam_stickers where media_id=$1) or exists(select 1 from fam_users where photo=$1) or exists(select 1 from fam_messages where media_id=$1 and audio is not null and (sender=$2 or receiver=$2 or receiver is null and group_id is null or group_id in (select group_id from fam_group_members where user_id=$2))) keep`, [id, me.id]))[0];
     const m = (may?.post || may?.snap || may?.keep) && await media(id);
     if (!m) throw new Fail(404, 'Niet gevonden');
     // Safari speelt video alleen af als de server stukken (Range) kan sturen.

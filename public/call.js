@@ -1,6 +1,6 @@
 // Bellen met één of meer mensen. Iedereen is rechtstreeks met iedereen verbonden (WebRTC, versleuteld); de server regelt alleen het overgaan.
 const $ = i => document.getElementById(i);
-export function setupCalls({ api, who, chatInfo, toast, ice, changed }) {
+export function setupCalls({ face, api, who, chatInfo, toast, ice, changed }) {
   let C = null, ac, ringT, clock, lock, chain = Promise.resolve();
   const send = (kind, data, to) => { const id = C?.id; if (!id) return chain; return chain = chain.then(() => api('signal', { call: id, kind, data, to })).catch(() => {}); };
   const status = t => { $('callStatus').textContent = t; };
@@ -11,7 +11,7 @@ export function setupCalls({ api, who, chatInfo, toast, ice, changed }) {
   }
   const stopTone = () => { clearInterval(ringT); if (navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(0); };
   function screen(mode) {
-    const p = C.group ? chatInfo(C.chat) : who(C.chat); $('call').hidden = false; $('call').dataset.mode = mode; $('call').classList.toggle('vid', C.video); $('call').classList.toggle('grp', C.group); $('callAv').textContent = p.emoji; $('callName').textContent = p.name;
+    const p = C.group ? chatInfo(C.chat) : who(C.chat); $('call').hidden = false; $('call').dataset.mode = mode; $('call').classList.toggle('vid', C.video); $('call').classList.toggle('grp', C.group); face($('callAv'), p); $('callName').textContent = p.name;
     $('cAccept').hidden = mode !== 'in'; $('cMic').hidden = mode === 'in'; for (const b of ['cCam', 'cFlip']) $(b).hidden = mode === 'in' || !C.video; $('cEnd').setAttribute('aria-label', mode === 'in' ? 'Weigeren' : 'Ophangen'); changed();
   }
   const VID = f => { const n = C?.group ? 480 : 960; return { facingMode: f, width: { ideal: n }, height: { ideal: Math.round(n * .5625) }, frameRate: { max: C?.group ? 20 : 30 } }; };
@@ -26,7 +26,7 @@ export function setupCalls({ api, who, chatInfo, toast, ice, changed }) {
   const grid = () => { const n = C ? C.peers.size : 0; $('tiles').dataset.n = n > 6 ? 8 : n > 4 ? 6 : n > 2 ? 4 : n; };
   function peer(c, id, caller) {
     drop(c, id); const pc = new RTCPeerConnection({ iceServers: ice() }), p = { pc, caller, wait: [] }, u = who(id); c.peers.set(id, p);
-    p.v = Object.assign(document.createElement('video'), { autoplay: true, playsInline: true }); p.el = document.createElement('div'); p.el.className = 'tile'; p.el.dataset.u = id; const a = document.createElement('span'), n = document.createElement('b'); a.className = 'av'; a.textContent = u.emoji; n.textContent = u.name; p.el.append(p.v, a, n); $('tiles').append(p.el); grid();
+    p.v = Object.assign(document.createElement('video'), { autoplay: true, playsInline: true }); p.el = document.createElement('div'); p.el.className = 'tile'; p.el.dataset.u = id; const a = document.createElement('span'), n = document.createElement('b'); a.className = 'av'; face(a, u); n.textContent = u.name; p.el.append(p.v, a, n); $('tiles').append(p.el); grid();
     c.stream.getTracks().forEach(t => pc.addTrack(t, c.stream)); if (c.video && !c.stream.getVideoTracks().length) pc.addTransceiver('video', { direction: 'recvonly' });
     pc.onicecandidate = e => { if (e.candidate && C === c) send('ice', e.candidate.toJSON(), id); };
     pc.ontrack = e => { if (p.v.srcObject !== e.streams[0]) p.v.srcObject = e.streams[0]; if (e.track.kind === 'video') p.el.classList.add('hasv'); p.v.play().catch(() => {}); };
